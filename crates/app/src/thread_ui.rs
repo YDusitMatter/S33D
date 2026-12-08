@@ -97,10 +97,14 @@ mod launch_task_tests {
                 // Resize the same panel and change its footer content. A tall
                 // window must show the final parameter without scrolling; a
                 // short one must retain the validation and action controls.
+                // The Properties panel has 12 pt side margins, whereas this
+                // test's CentralPanel has 8 pt side margins.
+                let min_panel_content_width = 286.0 - 2.0 * (12.0 - 8.0);
                 for (width, height, invalid, save_open) in [
                     (286., 1000., false, false),
                     (286., 620., true, false),
                     (286., 320., true, false),
+                    (min_panel_content_width, 620., true, false),
                     (420., 620., true, true),
                     (286., 1000., false, false),
                 ] {
@@ -110,7 +114,8 @@ mod launch_task_tests {
                         save_open.then(|| "Cannot read thread presets".into());
                     let size = egui::vec2(width, height);
                     let texts = frame_with_size(&ctx, &mut app, &target, size, vec![]);
-                    let mut expected = vec![lang.text("Generate thread", "生成螺纹")];
+                    let mut expected =
+                        vec![lang.text("Generate thread", "生成螺纹"), "save as preset"];
                     if invalid {
                         expected.extend([
                             "warning:",
@@ -408,21 +413,21 @@ fn editor(app: &mut S33DApp, ui: &mut egui::Ui, target: &Target) {
     let lang = app.settings.language;
     let unit = app.settings.unit;
     let chinese = lang == UiLanguage::ChineseSimplified;
-    // The parent properties scroller may offer more room than is visible.
-    // Use the remaining viewport, after the properties/header controls, and
-    // reserve only the footer's measured height (including wrapped warnings).
+    // Use the remaining clipped Properties area below the editor header.
+    // The footer budget includes the layout space from the scroll viewport
+    // through the bottom of the last action, including wrapped warnings.
     let footer_height_id = ui.make_persistent_id("thread_footer_height");
     let footer_height = ui.ctx().data(|data| data.get_temp::<f32>(footer_height_id));
+    let editor_top = ui.cursor().top();
     let available_height = (ui
         .available_rect_before_wrap()
         .bottom()
         .min(ui.clip_rect().bottom())
-        - ui.cursor().top())
-    .max(0.);
-    let parameter_height =
-        (available_height - footer_height.unwrap_or(0.) - ui.spacing().item_spacing.y).max(0.);
+        - editor_top)
+        .max(0.);
+    let parameter_height = (available_height - footer_height.unwrap_or(0.)).max(0.);
     // Only parameters scroll. Validation and Generate remain below this area.
-    egui::ScrollArea::vertical().id_salt("thread_parameters_scroll")
+    let parameters = egui::ScrollArea::vertical().id_salt("thread_parameters_scroll")
         .min_scrolled_height(0.)
         .max_height(parameter_height).show(ui, |ui| {
     ui.label(
@@ -639,7 +644,6 @@ fn editor(app: &mut S33DApp, ui: &mut egui::Ui, target: &Target) {
         });
     }
     });
-    let footer_top = ui.cursor().top();
     let p = &mut app.thread_params;
     app.thread_ui.mark_edited(p);
     ui.label(format!(
@@ -713,17 +717,24 @@ fn editor(app: &mut S33DApp, ui: &mut egui::Ui, target: &Target) {
             format!("warning: {}", localized_error(error, chinese)),
         );
     }
-    ui.small(lang.text(
-        "Sampled mesh result; one Undo step.",
-        "生成采样网格实体；一步撤销。",
-    ));
-    if ui
-        .add_enabled(
-            valid.is_ok(),
-            egui::Button::new(lang.text("Generate thread", "生成螺纹")),
-        )
-        .clicked()
-    {
+    let actions = ui.horizontal_wrapped(|ui| {
+        let generate = ui
+            .add_enabled(
+                valid.is_ok(),
+                egui::Button::new(lang.text("Generate thread", "生成螺纹")),
+            )
+            .on_hover_text(lang.text(
+                "Sampled mesh result; one Undo step.",
+                "生成采样网格实体；一步撤销。",
+            ));
+        let save_preset = ui.button("save as preset").on_hover_text(lang.text(
+            "Open a separate window to name and save these thread settings.",
+            "打开独立窗口，为当前螺纹设置命名并保存。",
+        ));
+        (generate.clicked(), save_preset.clicked())
+    });
+    let (generate, save_preset) = actions.inner;
+    if generate {
         match app.apply_threads(vec![target.clone()], app.thread_params.clone()) {
             Ok(_) if app.model_job.is_some() => {
                 app.thread_ui.error = None;
@@ -737,18 +748,15 @@ fn editor(app: &mut S33DApp, ui: &mut egui::Ui, target: &Target) {
             Err(e) => app.thread_ui.error = Some(e),
         }
     }
-    ui.separator();
-    if ui
-        .button("save as preset")
-        .on_hover_text(lang.text(
-            "Open a separate window to name and save these thread settings.",
-            "打开独立窗口，为当前螺纹设置命名并保存。",
-        ))
-        .clicked()
-    {
+    if save_preset {
         app.thread_ui.save_open = !app.thread_ui.save_open;
     }
-    let measured_footer_height = ui.cursor().top() - footer_top;
+    let visible_parameters = parameters
+        .inner_rect
+        .height()
+        .min(parameters.content_size.y);
+    let measured_footer_height = actions.response.rect.bottom() - editor_top - visible_parameters
+        + 1.0 / ui.ctx().pixels_per_point();
     ui.ctx()
         .data_mut(|data| data.insert_temp(footer_height_id, measured_footer_height));
     if footer_height.is_none_or(|height| (height - measured_footer_height).abs() > 0.5) {

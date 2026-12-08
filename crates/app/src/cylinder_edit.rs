@@ -160,14 +160,14 @@ impl S33DApp {
             ));
         }
         self.report_model_progress(("Rebuilding cylindrical wall…", "正在重建圆柱面…"), None)?;
-        // Draw 3D cylinders currently use a faceted extrusion. Rebuild
-        // their own radius parameter, rather than fusing an analytic sleeve
-        // to a polygon's circumscribed circle (which only touches its corners).
+        // Rebuild the native radius parameter and keep the original wall
+        // representation, including cylinders from old faceted projects.
         if let Feature::Primitive3D { params } = &self.doc.body(target.body_id).unwrap().feature {
             if params.kind == Primitive3DKind::Cylinder && !target.internal {
                 let mut params = *params;
                 params.radius = new_radius;
-                let shape = Self::build_insert_3d_shape(&mut self.kernel, &params)?;
+                let faceted = self.kernel.exact_shape(old_shape).is_none();
+                let shape = Self::build_primitive_3d_shape(&mut self.kernel, &params, faceted)?;
                 self.report_model_progress(("Validating solid…", "正在检查实体…"), None)?;
                 return Ok((shape, Feature::Primitive3D { params }));
             }

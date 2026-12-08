@@ -24,18 +24,12 @@ S33D 作者为 YDZM，项目保持 MPL-2.0。OCCT、Rust 依赖及字体分别�
 源码包不含用户模型、Git 数据、日志、同事目录或个人配置。完整锁定的 OCCT 依赖
 源码以 `.crate` 原始归档保存（可用 Windows 的 `tar` 解压），项目补丁单独保留。
 
-Version `0.1.0-alpha.1` uses the same transparent high-contrast artwork for the
-installer and application. At the user's request, the supplied design was
-edited with the built-in image tool to enlarge the S3 lettering and leaves and
-strengthen their colors. The `s33d-seed` and `s33d-sprouted` filenames retain
-their existing roles. The current master is
+The installer and application use the same transparent artwork. The master is
 `S33D/assets/icons/s33d-artwork.png`; from the extracted `S33D` directory, run
 `scripts/update-brand-icons.ps1 -Force` to reproduce the PNG/ICO assets and hash
 manifest. See `S33D/assets/icons/README.md` for the sizes and verification steps.
 
-`0.1.0-alpha.1` 的安装器与主程序统一使用用户于 2026-11-11 要求增强的透明图案：
-内置图像工具放大 S3 和叶片并提高色彩对比。当前母版、派生资源、校验清单与
-转换脚本均包含在源码包内；旧文件名保留兼容，原始附件与旧版留在本地备份。
+安装器与主程序使用同一图标。母版、派生图标、校验清单与转换脚本均包含在源码包内。
 
 ## Rebuild / replace the OCCT library
 

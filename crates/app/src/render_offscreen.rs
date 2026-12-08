@@ -59,7 +59,7 @@ pub fn render_png(
     renderer.rebuild(&device, scene);
     renderer.update_uniform(
         &queue,
-        &(camera.proj_matrix(width as f32 / height as f32)
+        &(camera.render_proj_matrix(width as f32 / height as f32)
             * camera.view_matrix_relative_to(frame.origin)),
         (camera.eye.as_dvec3() - frame.origin).as_vec3(),
         0.,
@@ -119,7 +119,7 @@ pub fn render_png(
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth_view,
                 depth_ops: Some(wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(1.),
+                    load: wgpu::LoadOp::Clear(RENDER_DEPTH_CLEAR),
                     store: wgpu::StoreOp::Store,
                 }),
                 stencil_ops: None,

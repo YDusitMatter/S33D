@@ -59,6 +59,34 @@ impl Target {
         a.distance(other_start) <= tolerance
     }
 
+    /// A rounded rim can fall within the mesh fitter's radial tolerance,
+    /// extending the inferred band a little past its exact end ring.
+    pub(crate) fn is_native_match_for_mesh_wall(&self, other: &Self) -> bool {
+        if self.face_id >= 0x8000_0000 || self.internal != other.internal {
+            return false;
+        }
+        let axis = DVec3::from_array(self.axis);
+        let other_axis = DVec3::from_array(other.axis);
+        let origin = DVec3::from_array(self.origin);
+        let offset = DVec3::from_array(other.origin) - origin;
+        let radial_tolerance = (self.radius * 1e-4).clamp(2e-5, 1e-3);
+        if (self.radius - other.radius).abs() > radial_tolerance
+            || axis.dot(other_axis).abs() < 1.0 - 1e-5
+        {
+            return false;
+        }
+        let other_end = offset + other_axis * other.length;
+        let z0 = offset.dot(axis);
+        let z1 = other_end.dot(axis);
+        // OCCT's default display deflection is 0.05 mm. Bound the axial
+        // allowance by band length so it cannot absorb adjacent short bands.
+        let axial_tolerance = 0.05_f64.min(self.length * 0.25);
+        (offset - axis * z0).length() <= radial_tolerance
+            && (other_end - axis * z1).length() <= radial_tolerance
+            && z0.min(z1).abs() <= axial_tolerance
+            && (z0.max(z1) - self.length).abs() <= axial_tolerance
+    }
+
     /// Carry a trusted cylindrical wall through an affine copy only while it
     /// remains circular. Axial scaling and reflections are valid; elliptical
     /// cross sections and sheared axes are not threadable cylinders.
@@ -1214,6 +1242,36 @@ mod tests {
         assert!(!t.same_wall(&Target {
             radius: f64::NAN,
             ..t.clone()
+        }));
+    }
+
+    #[test]
+    fn exact_wall_suppresses_mesh_fit_that_extends_into_fillet_but_keeps_other_walls() {
+        let native = Target {
+            origin: [0.0, 0.5, 0.0],
+            length: 9.5,
+            ..target(false)
+        };
+        let mesh = Target {
+            face_id: 0x8000_0000,
+            origin: [0.00008, 0.474, -0.00004],
+            radius: 2.99995,
+            length: 9.526,
+            ..native.clone()
+        };
+        assert!(!native.same_wall(&mesh));
+        assert!(native.is_native_match_for_mesh_wall(&mesh));
+        assert!(!native.is_native_match_for_mesh_wall(&Target {
+            internal: true,
+            ..mesh.clone()
+        }));
+        assert!(!native.is_native_match_for_mesh_wall(&Target {
+            origin: [0.004, 0.474, 0.0],
+            ..mesh.clone()
+        }));
+        assert!(!native.is_native_match_for_mesh_wall(&Target {
+            radius: 3.004,
+            ..mesh
         }));
     }
 

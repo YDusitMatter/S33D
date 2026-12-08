@@ -1,7 +1,7 @@
 ; Build with scripts/package-windows.ps1 after building both release executables.
 ; StageDir contains only the audited payload assembled by that script.
 #ifndef AppVersion
-  #define AppVersion "0.1.0-alpha.1"
+  #define AppVersion "0.1.0-alpha.2"
 #endif
 #ifndef FileVersion
   #define FileVersion "0.1.0.0"
@@ -80,11 +80,13 @@ S33DDesktop=创建桌面快捷方式
 S33DShortcuts=快捷方式：
 S33DUninstall=卸载 S33D Alpha Preview
 S33DUpdateBlocked=程序或 Agent 文件正在使用中，或安装目录不可写，无法更新 S33D。请关闭 S33D 及其 Agent 连接，检查安装目录权限后重试。尚未替换任何程序文件。
+S33DInstallIdError=无法写入本次安装标识。请检查安装目录的写入权限，然后重新运行安装程序。
 #else
 S33DDesktop=Create a desktop shortcut
 S33DShortcuts=Shortcuts:
 S33DUninstall=Uninstall S33D Alpha Preview
 S33DUpdateBlocked=S33D cannot be updated while its program or Agent files are in use or not writable. Close S33D and its Agent connections, check access to the installation folder, then retry. No application files have been replaced.
+S33DInstallIdError=Setup could not save the installation ID. Check write access to the installation directory and run Setup again.
 #endif
 
 [Tasks]
@@ -98,11 +100,23 @@ Name: "{group}\S33D Alpha Preview"; Filename: "{app}\s33d-app.exe"; WorkingDir: 
 Name: "{autodesktop}\S33D Alpha Preview"; Filename: "{app}\s33d-app.exe"; WorkingDir: "{app}"; IconFilename: "{app}\assets\icons\s33d-sprouted.ico"; Tasks: desktopicon
 Name: "{group}\{cm:S33DUninstall}"; Filename: "{uninstallexe}"
 
-; Deliberately no Run, Registry, InstallDelete, or UninstallDelete sections.
-; Uninstall removes only installed files/shortcuts tracked by Inno Setup.
+[UninstallDelete]
+Type: files; Name: "{app}\install-instance-id.txt"
+
 ; User projects, %LOCALAPPDATA%\S33D, and external Agent registration survive.
 
 [Code]
+var
+  InstallId: String;
+  InstallIdWritten: Boolean;
+
+function CoCreateGuid(var Guid: TGUID): HResult;
+  external 'CoCreateGuid@ole32.dll stdcall';
+function StringFromGUID2(var Guid: TGUID; Buffer: String; Size: Integer): Integer;
+  external 'StringFromGUID2@ole32.dll stdcall';
+function MoveFileEx(OldName, NewName: String; Flags: LongWord): Boolean;
+  external 'MoveFileExW@kernel32.dll stdcall';
+
 function OpenUpdateTarget(FileName: String; DesiredAccess, ShareMode: LongWord;
   SecurityAttributes: THandle; CreationDisposition, FlagsAndAttributes: LongWord;
   TemplateFile: THandle): THandle;
@@ -128,11 +142,50 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Guid: TGUID;
+  Buffer, Marker: String;
 begin
   Result := '';
   if not CanUpdateExecutable(ExpandConstant('{app}\s33d-app.exe')) or
      not CanUpdateExecutable(ExpandConstant('{app}\s33d-agent.exe')) then begin
     Log('S33D upgrade preflight blocked before file copy.');
     Result := ExpandConstant('{cm:S33DUpdateBlocked}');
+    Exit;
   end;
+
+  Marker := ExpandConstant('{app}\install-instance-id.txt');
+  SetLength(Buffer, 39);
+  if DirExists(Marker) or not CanUpdateExecutable(Marker) or
+     (CoCreateGuid(Guid) <> 0) or (StringFromGUID2(Guid, Buffer, 39) <> 39) then begin
+    Result := ExpandConstant('{cm:S33DInstallIdError}');
+    Exit;
+  end;
+  InstallId := Lowercase(Copy(Buffer, 2, 36));
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Marker, Temp: String;
+begin
+  if CurStep = ssPostInstall then begin
+    { PerformInstall has succeeded, including uninstall registration. A failed
+      or cancelled upgrade leaves the previous installation ID intact. }
+    Marker := ExpandConstant('{app}\install-instance-id.txt');
+    Temp := Marker + '.' + InstallId + '.tmp';
+    try
+      if SaveStringToFile(Temp, Utf8Encode(InstallId), False) then
+        InstallIdWritten := MoveFileEx(Temp, Marker, $1 or $8);
+    finally
+      if not InstallIdWritten then DeleteFile(Temp);
+    end;
+    if not InstallIdWritten then
+      RaiseException(ExpandConstant('{cm:S33DInstallIdError}'));
+  end;
+end;
+
+function GetCustomSetupExitCode: Integer;
+begin
+  Result := 0;
+  if not InstallIdWritten then Result := 10;
 end;

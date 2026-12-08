@@ -38,6 +38,8 @@
 
 ## 1. 界面布局 / Interface
 
+Windows 安装、升级或重装后，S33D 首次启动会清空“最近打开”并开启本机 Agent 控制。之后正常启动会保留新记录和手动设置。
+
 2026-09-19：Sketch 新增 Trim（修剪），悬停橙红色预览、单击删除顶点/交点间片段，支持逐次撤销重做。用法见 [中文手册](UserManual.zh-CN.md#修剪trim) / [English guide](UserManual.en.md#trim)。
 
 - 左侧是建模工具栏：选择 Sketch、Draw 3D、Extrude、Boolean、Mirror 等命令。
@@ -108,6 +110,7 @@
 - Sketch/Draw 3D 创建中可切换其它顶层工具，有效改动先 Apply/Done/Exit；空创建不产生对象，失败保留现场。Switching creation tools commits valid work first; empty sessions add nothing and failed commits preserve the session.
 
 - Draw 3D 可创建 Box、Cylinder、Sphere、Cone 和 Torus。
+- 新建 Cylinder 使用解析圆柱面。旧工程中的多边形圆柱沿用保存时的几何。圆形及同心圆环形草图区域拉伸后也使用解析圆柱面。
 - 球体现在单击放球心，右栏显示球心坐标，改半径不移动球心；轻量预览后 Apply 验证精确实体，再 Done。Sphere placement/Properties use the center; resizing keeps it fixed. Apply validates exact geometry before Done. Saved/Agent position retains the legacy base convention for compatibility.
 - 在右侧设置 Base Position、Width、Depth、Height、Radius 等参数。
 - Done 创建当前基础体；仍在 Draw 3D 状态时可重新选中并编辑参数。
@@ -142,10 +145,12 @@
 
 - Union 支持多个对象；选中对象统一改变预览色，Apply 后合并。
 - Subtract 计算 Original Object (A) − Subtracting Object (B)，Swap objects 交换两栏，最后 Apply 才执行。
+- 差集使用精确操作数时，“应用 / Apply”保留精确几何，并检查供显示和导出使用的网格。未切除材料或将完全切除 A 时，S33D 保留两个原对象并提示原因。切出多个分离实体时会报告结果对象包含的数量。
+- “生成近似网格副本 / Create mesh copy”可用时，从显示网格生成独立的近似结果，两个原对象保持可见。重新打开旧的精确差集时，若无法生成合格网格，S33D 保留可恢复的精确几何，在需要网格的操作中提示问题。
 - 点击任一栏展开可滚动的可见实体名称/编号菜单，也可在工作区或 Objects 点选。选到另一栏已有对象时，另一栏自动清空等待重选；两栏齐备后才允许 Apply。
 - Intersect 同样选择 Original object 与 Tool object，保留相交部分。
 - 单击操作数输入框可重新选择；Keep originals 决定是否保留原对象。
-- 布尔运算必须按 Apply 才正式生效。
+- 使用 Apply 提交运算；近似差集可用 Create mesh copy 生成单独结果。
 
 ## 13. Mirror、Split 与 Section View
 

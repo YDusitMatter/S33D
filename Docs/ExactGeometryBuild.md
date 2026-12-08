@@ -1,6 +1,6 @@
 # Exact geometry build and distribution notes
 
-Implementation status: 2026-09-09. Local upgrade implemented; workspace regression tests passed (235 tests, normal process exit) and the Debug workspace builds. New panels still require manual visual acceptance; this is not a public binary release. See Architecture.md for the reviewed current architecture.
+These notes describe the geometry backend used by the CAD Alpha Preview. See the [release notes](../packaging/RELEASE-NOTES.md) for changes in each build.
 
 S33D retains its existing App / Model / Kernel separation. The Kernel includes a small exception-catching C++ bridge to OCCT 7.8.1, supplied as source by pinned `occt-sys = 0.6.0`. No OCCT installation at a developer-specific absolute path is required. Rust owns copied B-Rep text and display meshes; no native pointer is persisted in projects.
 
@@ -32,7 +32,7 @@ Offset uses a frozen input snapshot and selected topology indices. Background pr
 
 `crates/kernel/native/occt_patches/Standard_Type.cxx` is derived from OCCT 7.8.1 and retains its upstream LGPL/exception copyright header (it is not relicensed as MPL). A small marked change gives the type registry container process lifetime. STEP static handles can otherwise unregister types after the ordinary registry destructor, causing a reproducible access violation during native test process exit. Individual type descriptors still unregister and free normally; the registry container is reclaimed by the OS at process exit. The bridge archive resolves this implementation before TKernel's original member, without modifying a shared Cargo cache. Include this modified source with corresponding OCCT source/build materials.
 
-OCCT is not covered by the project's MPL-2.0 license. Ship the upstream LGPL-2.1 and OCCT exception texts in `assets/licenses/occt/`, the third-party inventory, and all other required notices. The current development build uses static libraries. Before distributing binaries, review the applicable source/relinking requirements and provide the corresponding build materials; notices alone are not a complete distribution compliance package. Do not describe the OCCT header exception as a blanket static-link exemption. No public release is performed by this upgrade.
+The Windows build links OCCT statically. Distribute the upstream LGPL-2.1 and OCCT exception texts in `assets/licenses/occt/` along with the third-party inventory and corresponding build materials. The source kit includes the pinned OCCT dependency and S33D's compatibility patch. To rebuild, open `source/README.md` in your installation folder or `README.md` at the root of the extracted source kit.
 
 ### MSVC distribution path mapping
 

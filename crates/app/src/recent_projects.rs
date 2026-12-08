@@ -1,7 +1,49 @@
-//! Recently used editable projects live in UI preferences, never in a project.
+//! Recently used editable projects are shared by desktop windows in one profile.
 use std::path::{Path, PathBuf};
 
 pub const LIMIT: usize = 10;
+
+pub fn profile_path() -> PathBuf {
+    crate::agent_protocol::user_ui_state_path().with_file_name("recent_projects.json")
+}
+
+pub fn read(path: &Path) -> Result<Option<Vec<PathBuf>>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let paths: Vec<PathBuf> = serde_json::from_slice(&bytes)
+                .map_err(|err| format!("{}: {err}", path.display()))?;
+            Ok(Some(normalize(paths)))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(format!("{}: {err}", path.display())),
+    }
+}
+
+pub(crate) fn lock_history(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Serialize read/modify/write across instances. The lock is released when
+    // the handle is dropped, including when a window closes unexpectedly.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub fn record(path: &Path, legacy: &[PathBuf], project: &Path) -> Result<Vec<PathBuf>, String> {
+    let path_error = |err: std::io::Error| format!("{}: {err}", path.display());
+    let _lock = lock_history(path).map_err(path_error)?;
+    let mut entries = read(path)?.unwrap_or_else(|| legacy.to_vec());
+    remember(&mut entries, project);
+    let bytes = serde_json::to_vec_pretty(&entries).map_err(|err| err.to_string())?;
+    crate::app::project_session::atomic_write(path, &bytes).map_err(path_error)?;
+    Ok(entries)
+}
 
 fn absolute_path(path: &Path) -> Option<PathBuf> {
     if path.as_os_str().is_empty() {
@@ -65,6 +107,45 @@ pub fn name(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn successful_opens_from_stale_windows_share_one_recent_list() {
+        let temp = tempfile_for_recents();
+        let history = temp.join("recent_projects.json");
+        let older = temp.join("Previous session.s33d");
+        let first = temp.join("Window A.s33d");
+        let second = temp.join("Window B.s33d");
+        let legacy_snapshot = vec![older.clone()];
+        assert_eq!(read(&history).unwrap(), None);
+        assert_eq!(
+            record(&history, &legacy_snapshot, &first).unwrap(),
+            vec![first.clone(), older.clone()]
+        );
+        assert_eq!(
+            record(&history, &legacy_snapshot, &second).unwrap(),
+            vec![second.clone(), first.clone(), older.clone()]
+        );
+        assert_eq!(
+            record(&history, &legacy_snapshot, &first).unwrap(),
+            vec![first.clone(), second.clone(), older.clone()]
+        );
+        assert_eq!(read(&history).unwrap().unwrap(), vec![first, second, older]);
+        std::fs::remove_file(history.with_extension("lock")).unwrap();
+        std::fs::remove_file(history).unwrap();
+        std::fs::remove_dir(temp).unwrap();
+    }
+
+    fn tempfile_for_recents() -> PathBuf {
+        let time = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        std::env::temp_dir().join(format!(
+            "s33d-recent-{}-{}",
+            std::process::id(),
+            time.as_nanos()
+        ))
+    }
+
     #[test]
     fn recency_keeps_ten_unique_absolute_paths_and_survives_preferences_restart() {
         let mut settings = crate::app::AppSettings::default();

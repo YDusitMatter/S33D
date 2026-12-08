@@ -709,7 +709,7 @@ mod tests {
         assert!(app.body(solid).is_none());
         assert!(app.redo());
         let payload = app.project_to_s33d().unwrap();
-        let (doc, kernel, ..) = decode_s33d_project(&payload).unwrap();
+        let (doc, kernel, ..) = decode_s33d_project_with_progress(&payload, |_, _| Ok(())).unwrap();
         assert!(!kernel
             .tessellate(doc.body(solid).unwrap().shape.unwrap())
             .unwrap()
@@ -788,7 +788,7 @@ mod tests {
         assert_eq!(app.body(solid_id).unwrap().shape, old_shape);
         assert!(app.doc.redo());
         let payload = app.project_to_s33d().unwrap();
-        let (doc, _, ..) = decode_s33d_project(&payload).unwrap();
+        let (doc, _, ..) = decode_s33d_project_with_progress(&payload, |_, _| Ok(())).unwrap();
         assert!(matches!(
             doc.body(curve_id).unwrap().feature,
             Feature::EquationCurve { .. }
@@ -863,7 +863,8 @@ mod tests {
         let payload = app.project_to_s33d().unwrap();
         let mut value: Value = serde_json::from_str(&payload).unwrap();
         value["document"]["current"]["bodies"][0]["feature"]["EquationCurve"]["points"] = json!([]);
-        let (mut doc, _, ..) = decode_s33d_project(&value.to_string()).unwrap();
+        let (mut doc, _, ..) =
+            decode_s33d_project_with_progress(&value.to_string(), |_, _| Ok(())).unwrap();
         let Feature::EquationCurve { points, .. } = &doc.body(id).unwrap().feature else {
             panic!()
         };

@@ -23,13 +23,13 @@ fn camera_and_every_scene_layer_use_same_render_frame() {
     camera.target = Vec3::splat(1_000_000.0);
     let frame = RenderFrame::for_camera(&camera);
     let world = [1_000_000.25, 1_000_000.125, 1_000_000.0];
-    let vp = camera.proj_matrix(1.0) * camera.view_matrix_relative_to(frame.origin);
+    let vp = camera.render_proj_matrix(1.0) * camera.view_matrix_relative_to(frame.origin);
     let projected = vp.project_point3(Vec3::from_array(frame.world64(world)));
     let mut local = camera.clone();
     local.eye -= Vec3::splat(1_000_000.0);
     local.target -= Vec3::splat(1_000_000.0);
-    let expected =
-        (local.proj_matrix(1.0) * local.view_matrix()).project_point3(Vec3::new(0.25, 0.125, 0.0));
+    let expected = (local.render_proj_matrix(1.0) * local.view_matrix())
+        .project_point3(Vec3::new(0.25, 0.125, 0.0));
     assert!((projected - expected).length() < 1e-6);
 }
 
@@ -38,7 +38,7 @@ fn region_bias_tracks_physical_pixels_and_survives_outline_only() {
     let scene = ring_scene(DVec3::ZERO, 1.0, Vec3::new(2.0, 1.5, 5.0), true, false);
     let camera = scene.camera.as_ref().unwrap();
     let frame = RenderFrame::for_camera(camera);
-    let vp = camera.proj_matrix(1.0) * camera.view_matrix_relative_to(frame.origin);
+    let vp = camera.render_proj_matrix(1.0) * camera.view_matrix_relative_to(frame.origin);
     let bias = region_depth_bias(&scene, frame, vp, [128.0, 128.0]);
     assert!(bias > 0.0 && bias.is_finite());
     assert!((region_depth_bias(&scene, frame, vp, [256.0, 256.0]) * 2.0 - bias).abs() < 1e-9);
@@ -86,12 +86,12 @@ fn render(
     renderer.rebuild(device, scene);
     renderer.update_uniform(
         queue,
-        &(camera.proj_matrix(1.0) * camera.view_matrix_relative_to(frame.origin)),
+        &(camera.render_proj_matrix(1.0) * camera.view_matrix_relative_to(frame.origin)),
         (camera.eye.as_dvec3() - frame.origin).as_vec3(),
         region_depth_bias(
             scene,
             frame,
-            camera.proj_matrix(1.0) * camera.view_matrix_relative_to(frame.origin),
+            camera.render_proj_matrix(1.0) * camera.view_matrix_relative_to(frame.origin),
             [WIDTH as f32, HEIGHT as f32],
         ),
     );
@@ -143,6 +143,7 @@ fn render(
             depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
                 view: &depth_view,
                 depth_ops: Some(wgpu::Operations {
+                    // Match eframe's initial depth before the viewport resets it.
                     load: wgpu::LoadOp::Clear(1.0),
                     store: wgpu::StoreOp::Store,
                 }),
@@ -151,7 +152,7 @@ fn render(
             timestamp_writes: None,
             occlusion_query_set: None,
         });
-        renderer.draw(&mut pass);
+        renderer.draw_viewport(&mut pass);
     }
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
@@ -279,7 +280,7 @@ fn save_example(name: &str, pixels: &[u8]) {
 fn orange_near(pixels: &[u8], scene: &SceneData, world: DVec3, radius: i32) -> bool {
     let camera = scene.camera.as_ref().unwrap();
     let frame = RenderFrame::for_camera(camera);
-    let p = (camera.proj_matrix(1.0) * camera.view_matrix_relative_to(frame.origin))
+    let p = (camera.render_proj_matrix(1.0) * camera.view_matrix_relative_to(frame.origin))
         .project_point3(Vec3::from_array(frame.world64(world.to_array())));
     let cx = ((p.x + 1.0) * 0.5 * WIDTH as f32).floor() as i32;
     let cy = ((1.0 - p.y) * 0.5 * HEIGHT as f32).floor() as i32;
@@ -501,5 +502,55 @@ fn gpu_viewport_accepts_rgba_and_bgra_targets() {
             orange_near(&pixels, &scene, DVec3::new(1.0, 0.0, 0.0), 2),
             "outline absent: {format:?}"
         );
+    }
+}
+
+#[test]
+#[ignore = "requires an actual wgpu adapter; run explicitly for renderer acceptance"]
+fn gpu_perspective_resolves_close_surfaces_at_large_model_scale() {
+    let quad = |right, z, color| SceneMesh {
+        positions: vec![
+            [-100_000.0, -100_000.0, z],
+            [right, -100_000.0, z],
+            [right, 100_000.0, z],
+            [-100_000.0, 100_000.0, z],
+        ],
+        normals: vec![[0.0, 0.0, 1.0]; 4],
+        indices: vec![0, 1, 2, 0, 2, 3],
+        color,
+        ..Default::default()
+    };
+    let mut scene = SceneData {
+        camera: Some(Camera {
+            eye: Vec3::new(0.0, 0.0, 660_000.0),
+            target: Vec3::ZERO,
+            near: 0.5,
+            far: 2_200_000.0,
+            ..Default::default()
+        }),
+        meshes: vec![
+            quad(100_000.0, 0.0, [0.05, 0.9, 0.05]),
+            quad(100_000.0, 100.0, [0.9, 0.05, 0.05]),
+            quad(0.0, 200.0, [0.05, 0.05, 0.9]),
+        ],
+        ..Default::default()
+    };
+    for order in ["back to front", "front to back"] {
+        let png = render_png(&scene, WIDTH, HEIGHT, [0.0; 3]).unwrap();
+        let rgba = image::load_from_memory(&png)
+            .unwrap()
+            .into_rgba8()
+            .into_raw();
+        for (x, channel) in [(WIDTH * 3 / 8, 2), (WIDTH * 5 / 8, 0)] {
+            let i = ((HEIGHT / 2 * WIDTH + x) * 4) as usize;
+            let p = &rgba[i..i + 3];
+            assert!(
+                p.iter()
+                    .enumerate()
+                    .all(|(c, &v)| { c == channel || i16::from(p[channel]) > i16::from(v) + 40 }),
+                "wrong surface at pixel x={x} in {order} order: {p:?}"
+            );
+        }
+        scene.meshes.reverse();
     }
 }

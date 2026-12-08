@@ -39,7 +39,7 @@ def main():
                 if not p.is_file() or digest(p) != item['sha256']:
                     raise ValueError('Source archive does not match this frozen source: '+item['path'])
     version=source['version']
-    if version != '0.1.0-alpha.1':
+    if version != '0.1.0-alpha.2':
         raise ValueError('Review package identity before changing Alpha Preview version.')
     dependencies={}
     for name in ('s33d-app','s33d-agent'):

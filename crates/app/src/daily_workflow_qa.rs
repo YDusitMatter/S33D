@@ -42,83 +42,6 @@ fn sketch_reference_lines_skip_split_triangle_seams() {
 }
 
 #[test]
-#[ignore = "Run with S33D_PROJECT6 pointing to the user's regression project"]
-fn project6_surface_sketch_entry_exit() {
-    use glam::Vec3;
-    use std::time::Instant;
-    let timed = |label: &str, run: &mut dyn FnMut()| {
-        let start = Instant::now();
-        run();
-        eprintln!("{label}: {:.1} ms", start.elapsed().as_secs_f64() * 1000.);
-    };
-    let path = std::env::var_os("S33D_PROJECT6").expect("Set S33D_PROJECT6");
-    let input = std::fs::read_to_string(path).unwrap();
-    let ctx = egui::Context::default();
-    let mut app = S33DApp::new(&eframe::CreationContext::_new_kittest(ctx));
-    app.load_s33d_project(&input).unwrap();
-    let original_bodies = app.doc.bodies.len();
-    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440., 900.));
-    app.viewport_rect = rect;
-    app.camera.eye = Vec3::new(-7.57, 160., 31.13);
-    app.camera.target = Vec3::new(-7.57, 20., 31.13);
-    app.camera.up = -Vec3::Z;
-    app.camera.ortho = true;
-    app.camera.ortho_half = 85.;
-    timed("First Idle scene (includes display weld)", &mut || {
-        app.refresh_scene()
-    });
-
-    for draw in [false, true] {
-        let mut face = None;
-        timed("Select forward planar face", &mut || {
-            face = app.pick_face(rect.center(), rect).map(|(face, _)| face)
-        });
-        let face = face.expect("pick Project 6 cap");
-        assert!(face.normal[1] > 0.99 && face.area_mm2 > 100.);
-        app.face_pick = Some(face.clone());
-        timed("Surface menu profile check", &mut || {
-            eprintln!("Bounded profile: {}", app.has_bounded_planar_selection());
-        });
-        timed("Sketch On", &mut || app.sketch_on_selected_profile());
-        assert_eq!(app.mode, Mode::Sketch);
-        assert_eq!(app.sketch_on_body, Some(face.body_id));
-        timed("First Sketch scene", &mut || app.refresh_scene());
-        let (line_vertices, marker_vertices) = {
-            let scene = app.scene.lock().unwrap();
-            (
-                scene
-                    .body_edge_lines
-                    .iter()
-                    .map(|group| group.positions.len())
-                    .sum::<usize>(),
-                scene.sketch_point_lines.positions.len(),
-            )
-        };
-        eprintln!("Sketch reference line vertices: {line_vertices}");
-        eprintln!("Sketch marker line vertices: {marker_vertices}");
-        assert!(line_vertices < 300_000);
-        assert!(marker_vertices > 0 && marker_vertices < 410_000);
-        assert!(!app.sketch.as_ref().unwrap().external_key_points.is_empty());
-        app.bump_scene();
-        timed("Next Sketch scene", &mut || app.refresh_scene());
-        if draw {
-            app.sketch
-                .as_mut()
-                .unwrap()
-                .entities
-                .push(SketchEntity::Circle { c: [0.; 2], r: 1. });
-        }
-        timed("Exit Sketch", &mut || app.exit_sketch());
-        assert_eq!(app.mode, Mode::Idle);
-        assert_eq!(app.doc.bodies.len(), original_bodies + usize::from(draw));
-        timed("Shaded scene after exit", &mut || app.refresh_scene());
-        timed("Face hover after exit", &mut || {
-            app.update_hover(rect.center(), rect)
-        });
-    }
-}
-
-#[test]
 fn polygon_hole_rims_join_across_side_counts_and_corner_angles() {
     use glam::{DVec2, Vec3};
     let regular = |count: usize, phase: f64, radius: f64| {
@@ -263,7 +186,7 @@ fn polygon_hole_rims_join_across_side_counts_and_corner_angles() {
                 app.selected,
                 vec![latest],
                 "case {case} at side {i}: {:?}",
-                app.history
+                app.toasts
             );
             latest = app.selected[0];
         }
@@ -417,7 +340,7 @@ fn successive_hexagonal_hole_chamfers_share_the_six_miter_joints() {
         app.selected = vec![picked.body_id];
         app.selected_edge = Some(picked);
         app.apply_chamfer();
-        assert_ne!(app.selected, vec![latest], "side {i}: {:?}", app.history);
+        assert_ne!(app.selected, vec![latest], "side {i}: {:?}", app.toasts);
         latest = app.selected[0];
         operations.push(latest);
         let result_volume = volume(&mut app, latest);
@@ -1840,4 +1763,240 @@ fn copied_project2_bore_can_be_selected_and_threaded() {
         original,
         "Fixture stays unchanged"
     );
+}
+
+#[test]
+fn dense_surface_sketch_polygon_pick_double_click_and_pocket() {
+    use glam::Vec3;
+
+    // Build a closed box whose top face at y = 20.3f32 has 110x110x2 = 24,200 triangles
+    // (>72,000 vertices summed in pick_face), reproducing dense-cap f32 accumulation
+    // and oblique host-face overlap from dense planar meshes.
+    let grid_n = 110usize;
+    let x0 = -60.0_f32;
+    let x1 = 60.0_f32;
+    let z0 = -60.0_f32;
+    let z1 = 60.0_f32;
+    let y0 = 0.0_f32;
+    let y1 = 20.3_f32;
+    let mut positions = Vec::new();
+    let mut indices = Vec::new();
+    let stride = grid_n + 1;
+    for iz in 0..=grid_n {
+        let z = z0 + (z1 - z0) * (iz as f32 / grid_n as f32);
+        for ix in 0..=grid_n {
+            let x = x0 + (x1 - x0) * (ix as f32 / grid_n as f32);
+            positions.push([x, y1, z]);
+        }
+    }
+    for iz in 0..grid_n {
+        for ix in 0..grid_n {
+            let a = (iz * stride + ix) as u32;
+            let b = a + 1;
+            let c = ((iz + 1) * stride + ix + 1) as u32;
+            let d = ((iz + 1) * stride + ix) as u32;
+            // Upward (+Y) winding: (b - a) x (c - a) = (+X) x (+Z) -> -Y, so flip to (a, d, c), (a, c, b)
+            indices.extend_from_slice(&[a, d, c, a, c, b]);
+        }
+    }
+    let bbase = positions.len() as u32;
+    for iz in 0..=grid_n {
+        let z = z0 + (z1 - z0) * (iz as f32 / grid_n as f32);
+        for ix in 0..=grid_n {
+            let x = x0 + (x1 - x0) * (ix as f32 / grid_n as f32);
+            positions.push([x, y0, z]);
+        }
+    }
+    for iz in 0..grid_n {
+        for ix in 0..grid_n {
+            let a = bbase + (iz * stride + ix) as u32;
+            let b = a + 1;
+            let c = bbase + ((iz + 1) * stride + ix + 1) as u32;
+            let d = bbase + ((iz + 1) * stride + ix) as u32;
+            indices.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    for i in 0..grid_n {
+        let t0 = i as u32;
+        let t1 = (i + 1) as u32;
+        let b0 = bbase + t0;
+        let b1 = bbase + t1;
+        indices.extend_from_slice(&[t0, t1, b1, t0, b1, b0]);
+        let rt0 = (grid_n * stride + i) as u32;
+        let rt1 = (grid_n * stride + i + 1) as u32;
+        let rb0 = bbase + rt0;
+        let rb1 = bbase + rt1;
+        indices.extend_from_slice(&[rt1, rt0, rb0, rt1, rb0, rb1]);
+        let lt0 = (i * stride) as u32;
+        let lt1 = ((i + 1) * stride) as u32;
+        let lb0 = bbase + lt0;
+        let lb1 = bbase + lt1;
+        indices.extend_from_slice(&[lt1, lt0, lb0, lt1, lb0, lb1]);
+        let qt0 = (i * stride + grid_n) as u32;
+        let qt1 = ((i + 1) * stride + grid_n) as u32;
+        let qb0 = bbase + qt0;
+        let qb1 = bbase + qt1;
+        indices.extend_from_slice(&[qt0, qt1, qb1, qt0, qb1, qb0]);
+    }
+
+    let ctx = egui::Context::default();
+    let mut app = S33DApp::new(&eframe::CreationContext::_new_kittest(ctx.clone()));
+    app.settings.show_tool_exit_confirmation = false;
+    app.snap_enabled = false;
+    app.snap_step = 0.1;
+
+    let shape = app
+        .kernel
+        .insert_mesh(s33d_kernel::MeshData::new(positions, indices));
+    let solid = app.doc.alloc_id();
+    app.doc.add_body(Body {
+        id: solid,
+        name: "Dense Plate".into(),
+        kind: BodyKind::Solid,
+        feature: Feature::Imported {
+            path: String::new(),
+        },
+        shape: Some(shape),
+        material: Default::default(),
+        visible: true,
+    });
+
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1440.0, 900.0));
+    app.viewport_rect = rect;
+    app.camera.eye = Vec3::new(0.0, 160.0, 0.0);
+    app.camera.target = Vec3::new(0.0, 20.3, 0.0);
+    app.camera.up = -Vec3::Z;
+    app.camera.ortho = true;
+    app.camera.ortho_half = 85.0;
+
+    let (face, _) = app
+        .pick_face(rect.center(), rect)
+        .expect("pick dense top face");
+    assert!(
+        (face.center[1] - y1).abs() < 1e-4,
+        "center={:?}",
+        face.center
+    );
+    assert!(face.normal[1] > 0.9999, "normal={:?}", face.normal);
+    app.selected = vec![solid];
+    app.face_pick = Some(face);
+    app.sketch_on_selected_profile();
+    assert_eq!(app.mode, Mode::Sketch);
+
+    // Draw a 6-sided polygon off-center on the host surface via real viewport clicks.
+    app.set_sketch_tool(SketchTool::Polygon);
+    let plane = app.sketch.as_ref().unwrap().plane;
+    let poly_center_world = Vec3::from_array(plane.to_world(28.0, 19.0).map(|v| v as f32));
+    let poly_vertex_world = Vec3::from_array(plane.to_world(36.0, 19.0).map(|v| v as f32));
+    let send_frame =
+        |ctx: &egui::Context, app: &mut S33DApp, pos: egui::Pos2, pressed: Option<bool>| {
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            if let Some(pressed) = pressed {
+                events.push(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Default::default(),
+                });
+            }
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ctx, |ui| {
+                            let response =
+                                ui.allocate_rect(ui.max_rect(), egui::Sense::click_and_drag());
+                            app.viewport_rect = response.rect;
+                            app.on_pointer_move(pos, rect);
+                            app.viewport_pointer(&response);
+                        });
+                },
+            );
+        };
+    let send_click = |ctx: &egui::Context, app: &mut S33DApp, pos: egui::Pos2| {
+        send_frame(ctx, app, pos, None);
+        send_frame(ctx, app, pos, Some(true));
+        send_frame(ctx, app, pos, Some(false));
+    };
+    // Also place an older visible large coplanar sketch on the same top surface,
+    // verifying a newly drawn smaller polygon on that surface is never swallowed by it.
+    let older_sketch = app.doc.alloc_id();
+    app.doc.add_body(Body {
+        id: older_sketch,
+        name: "Older Cap Sketch".into(),
+        kind: BodyKind::Sketch,
+        feature: Feature::Sketch(SketchFeature {
+            vertex_locks: Default::default(),
+            plane,
+            entities: vec![SketchEntity::Rect {
+                c1: [-55.0, -55.0],
+                c2: [55.0, 55.0],
+            }],
+            on_body: Some(solid),
+            world_xyz_coordinates: false,
+        }),
+        shape: None,
+        material: Default::default(),
+        visible: true,
+    });
+
+    let c_pos = app.world_to_viewport(poly_center_world, rect).unwrap();
+    let v_pos = app.world_to_viewport(poly_vertex_world, rect).unwrap();
+    send_click(&ctx, &mut app, c_pos);
+    send_click(&ctx, &mut app, v_pos);
+    assert_eq!(app.sketch.as_ref().unwrap().entities.len(), 1);
+
+    // Deselect, then click ~6 pixels (~1.0 mm–1.9 mm) from a polygon edge in Pick mode.
+    app.set_sketch_tool(SketchTool::Pick);
+    app.sketch_deselect();
+    assert!(app.sketch.as_ref().unwrap().selected_entities().is_empty());
+    send_click(&ctx, &mut app, v_pos + egui::vec2(5.5, 0.0));
+    assert_eq!(app.sketch.as_ref().unwrap().selected_entities(), vec![0]);
+
+    // Exit sketch and double-click inside the polygon from an oblique perspective view.
+    app.exit_sketch();
+    assert_eq!(app.mode, Mode::Idle);
+    let sketch_id = app
+        .doc
+        .bodies
+        .iter()
+        .rev()
+        .find(|b| b.kind == BodyKind::Sketch)
+        .unwrap()
+        .id;
+    assert_ne!(sketch_id, older_sketch);
+
+    app.camera.ortho = false;
+    app.camera.eye = Vec3::new(95.0, 95.0, 95.0);
+    app.camera.target = poly_center_world;
+    app.camera.up = Vec3::Y;
+    let target_screen = app.world_to_viewport(poly_center_world, rect).unwrap();
+    send_click(&ctx, &mut app, target_screen);
+    send_click(&ctx, &mut app, target_screen);
+    assert_eq!(app.selected, vec![sketch_id]);
+    assert_eq!(app.selected_regions, vec![0]);
+
+    // Even if a legacy saved project stored a slightly recessed f32 sketch origin (e.g. -0.02 mm),
+    // double-clicking the polygon still selects the polygon region rather than the host cap.
+    if let Feature::Sketch(sk) = &mut app.doc.body_mut(sketch_id).unwrap().feature {
+        sk.plane.origin[1] -= 0.02;
+    }
+    app.clear_selection();
+    app.clear_hover_preview();
+    send_click(&ctx, &mut app, target_screen);
+    send_click(&ctx, &mut app, target_screen);
+    assert_eq!(app.selected, vec![sketch_id]);
+    assert_eq!(app.selected_regions, vec![0]);
+
+    // Pocket the selected polygon region into the host body cleanly.
+    app.start_pocket();
+    assert_eq!(app.extrude_ctx.as_ref().unwrap().target_body, Some(solid));
+    app.set_extrude_depth(5.0);
+    app.commit_extrude();
+    assert_ne!(app.doc.body(solid).unwrap().shape, Some(shape));
 }

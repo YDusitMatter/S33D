@@ -196,7 +196,7 @@ pub fn build_mesh(p: &FastenerParams) -> Result<MeshData, String> {
             // The female groove accepts the male crest, halfway between its
             // grooves. Rotate the cutter without rotating the nut body.
             tool.transform(&glam::Mat4::from_rotation_y(PI as f32));
-            boolean(&blank, &tool, mesh_bool::BoolOp::Subtract)?
+            mesh_bool::subtract_feature(&blank, &tool).map_err(|e| e.to_string())?
         } else {
             blank
         }

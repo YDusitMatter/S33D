@@ -77,59 +77,6 @@ fn unrelated_or_ambiguous_visible_solids_do_not_get_a_pocket_automatically() {
     assert_eq!(app.extrude_ctx.as_ref().unwrap().target_body, None);
 }
 
-#[test]
-#[ignore = "Requires a copy of the local display holder project"]
-fn display_holder_sketch_one_circles_infer_chamfer_14() {
-    let path = std::env::var("S33D_DISPLAY_HOLDER_PROJECT").unwrap();
-    let mut app = app();
-    app.load_s33d_project(&std::fs::read_to_string(path).unwrap())
-        .unwrap();
-    let sketch = app
-        .doc
-        .bodies
-        .iter()
-        .find(|b| b.name == "Sketch 1")
-        .unwrap()
-        .id;
-    let target = app
-        .doc
-        .bodies
-        .iter()
-        .find(|b| b.name == "Chamfer 14")
-        .unwrap()
-        .id;
-    app.doc.body_mut(sketch).unwrap().visible = true;
-    let circles: Vec<_> = app
-        .body(sketch)
-        .unwrap()
-        .sketch()
-        .unwrap()
-        .entities
-        .iter()
-        .filter_map(|entity| match entity {
-            SketchEntity::Circle { c, .. } => Some(*c),
-            _ => None,
-        })
-        .collect();
-    let regions = app.regions_of(sketch);
-    assert_eq!(circles.len(), 6);
-    for center in circles {
-        let region = regions
-            .iter()
-            .position(|region| s33d_model::point_in_region(center, region))
-            .unwrap();
-        app.selected = vec![sketch];
-        assert!(app.set_region_selection(sketch, vec![region]));
-        app.start_pocket();
-        assert_eq!(
-            app.extrude_ctx.as_ref().unwrap().target_body,
-            Some(target),
-            "{center:?}"
-        );
-        app.cancel_extrude();
-    }
-}
-
 fn preview_range(app: &S33DApp) -> (f64, f64) {
     let ctx = app.extrude_ctx.as_ref().unwrap();
     let mut min = f64::INFINITY;
@@ -164,6 +111,12 @@ fn shallow_pocket_preview_starts_on_sketch_plane_and_commit_retains_exact_depth(
             "preview cannot commit"
         );
         app.commit_extrude();
+        assert_ne!(
+            app.body(solid).unwrap().shape,
+            original,
+            "Pocket failed for {normal:?}: {:?}",
+            app.toasts,
+        );
         let result = app.body(solid).unwrap().shape.unwrap();
         let mesh = app.kernel.tessellate(result).unwrap();
         let origin = plane.origin() + plane.normal() * 5.;

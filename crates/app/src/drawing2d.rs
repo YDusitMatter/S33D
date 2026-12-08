@@ -233,7 +233,7 @@ impl S33DApp {
             let mesh = match self
                 .mesh_cache
                 .get(&shape)
-                .cloned()
+                .map(|cached| cached.mesh.clone())
                 .map(Ok)
                 .unwrap_or_else(|| self.kernel.tessellate(shape))
             {

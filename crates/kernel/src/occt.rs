@@ -28,6 +28,8 @@ pub struct ExactShape {
     pub planar_faces: Vec<bool>,
     pub face_count: u32,
     pub solid_count: u32,
+    pub solid_volume: f64,
+    pub mesh_error: Option<String>,
 }
 
 extern "C" {
@@ -41,6 +43,8 @@ extern "C" {
     ) -> *mut c_void;
     fn s33d_occt_surface(points: *const f64, nu: usize, nv: usize, fill: bool) -> *mut c_void;
     fn s33d_occt_read(brep: *const c_char) -> *mut c_void;
+    fn s33d_occt_read_subtraction(brep: *const c_char) -> *mut c_void;
+    fn s33d_occt_read_subtraction_geometry(brep: *const c_char) -> *mut c_void;
     fn s33d_occt_cylinders(brep: *const c_char) -> *mut c_void;
     fn s33d_occt_mesh(
         positions: *const f64,
@@ -101,6 +105,7 @@ extern "C" {
     fn s33d_occt_planar_faces(result: *const c_void, i: usize) -> *const u8;
     fn s33d_occt_face_count(result: *const c_void, i: usize) -> u32;
     fn s33d_occt_solid_count(result: *const c_void, i: usize) -> u32;
+    fn s33d_occt_solid_volume(result: *const c_void, i: usize) -> f64;
 }
 
 fn error(message: impl Into<String>) -> KernelError {
@@ -122,11 +127,21 @@ impl NativeResult {
             Self(NonNull::new(pointer).ok_or_else(|| error("Native geometry allocation failed"))?);
         let message = CStr::from_ptr(s33d_occt_error(pointer)).to_string_lossy();
         if !message.is_empty() {
-            return Err(error(message.into_owned()));
+            return Err(match message.as_ref() {
+                "Subtract did not remove any material" => KernelError::SubtractNoMaterial,
+                "Subtract removed the entire target" => KernelError::SubtractRemovedTarget,
+                text => match text.strip_prefix("Subtract tessellation: ") {
+                    Some(detail) => KernelError::SubtractTessellation(detail.to_owned()),
+                    None => error(message.into_owned()),
+                },
+            });
         }
         Ok(result)
     }
     fn shapes(&self) -> Result<Vec<ExactShape>> {
+        self.shapes_with_mesh_error(None)
+    }
+    fn shapes_with_mesh_error(&self, mesh_error: Option<&str>) -> Result<Vec<ExactShape>> {
         let r = self.0.as_ptr();
         let mut shapes = Vec::new();
         // Native buffers remain owned by self until all slices have been copied.
@@ -134,6 +149,31 @@ impl NativeResult {
             for i in 0..s33d_occt_count(r) {
                 let vertices = s33d_occt_vertices(r, i);
                 let triangles = s33d_occt_triangles(r, i);
+                let brep = CStr::from_ptr(s33d_occt_brep(r, i))
+                    .to_str()
+                    .map_err(|_| error("Invalid B-Rep encoding"))?
+                    .to_owned();
+                let face_count = s33d_occt_face_count(r, i);
+                let planar_faces =
+                    std::slice::from_raw_parts(s33d_occt_planar_faces(r, i), face_count as usize)
+                        .iter()
+                        .map(|&value| value != 0)
+                        .collect();
+                let solid_count = s33d_occt_solid_count(r, i);
+                let solid_volume = s33d_occt_solid_volume(r, i);
+                if let Some(detail) = mesh_error {
+                    shapes.push(ExactShape {
+                        brep,
+                        mesh: MeshData::default(),
+                        triangle_faces: Vec::new(),
+                        planar_faces,
+                        face_count,
+                        solid_count,
+                        solid_volume,
+                        mesh_error: Some(detail.to_owned()),
+                    });
+                    continue;
+                }
                 if vertices == 0
                     || triangles == 0
                     || vertices > 10_000_000
@@ -170,33 +210,28 @@ impl NativeResult {
                 );
                 let triangle_faces =
                     std::slice::from_raw_parts(s33d_occt_faces(r, i), triangles).to_vec();
-                let face_count = s33d_occt_face_count(r, i);
                 if triangle_faces.iter().any(|&face| face >= face_count) {
                     return Err(error("Invalid topology-face map"));
                 }
                 shapes.push(ExactShape {
-                    brep: CStr::from_ptr(s33d_occt_brep(r, i))
-                        .to_str()
-                        .map_err(|_| error("Invalid B-Rep encoding"))?
-                        .to_owned(),
+                    brep,
                     mesh,
                     triangle_faces,
-                    planar_faces: std::slice::from_raw_parts(
-                        s33d_occt_planar_faces(r, i),
-                        face_count as usize,
-                    )
-                    .iter()
-                    .map(|&value| value != 0)
-                    .collect(),
+                    planar_faces,
                     face_count,
-                    solid_count: s33d_occt_solid_count(r, i),
+                    solid_count,
+                    solid_volume,
+                    mesh_error: None,
                 });
             }
         }
         Ok(shapes)
     }
     fn one(&self) -> Result<ExactShape> {
-        let mut shapes = self.shapes()?;
+        self.one_with_mesh_error(None)
+    }
+    fn one_with_mesh_error(&self, mesh_error: Option<&str>) -> Result<ExactShape> {
+        let mut shapes = self.shapes_with_mesh_error(mesh_error)?;
         if shapes.len() != 1 {
             return Err(error("Expected exactly one native result"));
         }
@@ -310,11 +345,27 @@ impl ExactShape {
         }
     }
     pub fn from_brep(text: &str) -> Result<Self> {
+        Self::read_brep(text, s33d_occt_read, None)
+    }
+
+    pub(crate) fn from_subtraction_brep(text: &str) -> Result<Self> {
+        Self::read_brep(text, s33d_occt_read_subtraction, None)
+    }
+
+    pub(crate) fn from_subtraction_geometry(text: &str, detail: &str) -> Result<Self> {
+        Self::read_brep(text, s33d_occt_read_subtraction_geometry, Some(detail))
+    }
+
+    fn read_brep(
+        text: &str,
+        read: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+        mesh_error: Option<&str>,
+    ) -> Result<Self> {
         let text = cstring(text)?;
         let _lock = NATIVE_LOCK
             .lock()
             .map_err(|_| error("Native geometry lock poisoned"))?;
-        unsafe { NativeResult::take(s33d_occt_read(text.as_ptr()))?.one() }
+        unsafe { NativeResult::take(read(text.as_ptr()))?.one_with_mesh_error(mesh_error) }
     }
     pub fn import_step(text: &str) -> Result<Vec<Self>> {
         Self::import_step_placed(text, false)

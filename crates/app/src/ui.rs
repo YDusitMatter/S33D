@@ -154,7 +154,9 @@ fn apply_design_system(ctx: &egui::Context, settings: &AppSettings) {
     visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::WHITE);
     visuals.hyperlink_color = accent;
     visuals.widgets.noninteractive.bg_fill = PANEL;
-    visuals.widgets.noninteractive.weak_bg_fill = egui::Color32::TRANSPARENT;
+    // egui uses this fill to tint disabled controls. A transparent tint
+    // discards their paint, including the label of the disabled Save button.
+    visuals.widgets.noninteractive.weak_bg_fill = PANEL;
     visuals.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER);
     visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
     visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(7);
@@ -533,7 +535,10 @@ pub fn draw(app: &mut S33DApp, ctx: &egui::Context) {
                 ui.disable();
             }
             // Camera 固定在右边栏最上
-            if app.thread_ui.expanded || app.open_thread_panel {
+            let thread_layout = app.mode == Mode::Idle
+                && !app.drawing.open
+                && (app.thread_ui.expanded || app.open_thread_panel);
+            if thread_layout {
                 egui::CollapsingHeader::new(
                     app.settings.language.text("View controls", "视图控制"),
                 )
@@ -547,8 +552,7 @@ pub fn draw(app: &mut S33DApp, ctx: &egui::Context) {
             // 底部的小型滚动区，优先让 Apply / Done / Exit Sketch 保持可见。
             let compact_history = (app.mode == Mode::Sketch && app.settings.beginner_mode)
                 || app.drawing.open
-                || app.thread_ui.expanded
-                || app.open_thread_panel;
+                || thread_layout;
             let history_height = history_panel_height(ui.available_height(), compact_history);
             egui::TopBottomPanel::bottom("history_panel")
                 .resizable(false)
@@ -558,9 +562,20 @@ pub fn draw(app: &mut S33DApp, ctx: &egui::Context) {
             ctx.data_mut(|data| {
                 data.insert_temp(egui::Id::new("properties_height"), ui.available_height())
             });
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| properties(app, ui));
+            if thread_layout {
+                // The expanded thread editor already scrolls its parameters.
+                // Give it the actual Properties slot so its fixed actions are
+                // measured against the same viewport that paints them.
+                let slot = ui.available_rect_before_wrap();
+                ui.scope_builder(egui::UiBuilder::new().max_rect(slot), |ui| {
+                    ui.set_clip_rect(ui.clip_rect().intersect(slot));
+                    properties(app, ui);
+                });
+            } else {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| properties(app, ui));
+            }
         });
 
     // 中央 3D 视口
@@ -816,15 +831,32 @@ fn file_menu(app: &mut S33DApp, ui: &mut egui::Ui) {
         }
         if ui
             .button(language.text("Open Project…", "打开项目…"))
+            .on_hover_text(language.text(
+                "Open an S33D project with progress and elapsed time.",
+                "打开 S33D 工程，显示加载进度和用时。",
+            ))
             .clicked()
         {
             open_project(app, ui.ctx());
             ui.close_menu();
         }
         ui.menu_button(language.text("Open Recent", "最近打开"), |ui| {
+            let pass = ui.ctx().cumulative_pass_nr();
+            let menu = ui.id().with("recent_projects_previous_pass");
+            let opening = ui.data_mut(|data| {
+                let previous = data.get_temp::<u64>(menu);
+                data.insert_temp(menu, pass);
+                previous.is_none_or(|previous| pass.saturating_sub(previous) > 1)
+            });
+            if opening {
+                app.refresh_recent_projects();
+            }
             let paths = app.settings.recent_projects.clone();
             if paths.is_empty() {
-                ui.weak(language.text("No recent projects", "暂无最近工程"));
+                ui.weak(language.text(
+                    "Open or save an S33D project to add it here.",
+                    "成功打开或保存 S33D 工程后，会显示在这里。",
+                ));
             }
             for path in paths {
                 if ui
@@ -4551,8 +4583,8 @@ fn camera_properties(app: &mut S33DApp, ui: &mut egui::Ui) {
         }
         if ui.button(language.text("Recenter", "重新居中"))
             .on_hover_text(language.text(
-                "Center visible objects in perspective and fit their size; keep the viewing direction",
-                "切换到透视，将可见对象居中并适配大小，保留当前观察方向",
+                "Center and fit visible objects in perspective, recalculating the clipping range along the current viewing direction",
+                "沿当前观察方向切换到透视，将可见对象居中并适配大小，同时重算裁剪范围",
             )).clicked() {
             app.recenter_view();
             cam = app.camera.clone();
@@ -4659,7 +4691,7 @@ fn camera_properties(app: &mut S33DApp, ui: &mut egui::Ui) {
 
     if changed {
         app.camera = cam;
-        app.bump_scene();
+        app.view_changed();
     }
 }
 
@@ -6488,6 +6520,17 @@ fn properties(app: &mut S33DApp, ui: &mut egui::Ui) {
         {
             app.apply_boolean_pair();
         }
+        if app.can_apply_subtraction_mesh_copy()
+            && ui
+                .button(language.text("Create mesh copy", "生成近似网格副本"))
+                .on_hover_text(language.text(
+                    "Use the display meshes to cut an approximate copy, keeping both original objects.",
+                    "用显示网格计算近似差集，并保留两个原对象。",
+                ))
+                .clicked()
+        {
+            app.apply_subtraction_mesh_copy();
+        }
         if ui
             .button(language.text("Cancel (Esc)", "取消（Esc）"))
             .clicked()
@@ -6716,6 +6759,20 @@ fn properties(app: &mut S33DApp, ui: &mut egui::Ui) {
                 "{}: {}",
                 language.text("Volume", "体积"),
                 format_volume(unit, volume)
+            ));
+        } else if let Some(exact) = app
+            .kernel
+            .exact_shape(shape)
+            .filter(|shape| shape.mesh_error.is_some())
+        {
+            ui.weak(language.text(
+                "The exact solid is available for STEP export. Its display mesh could not be generated.",
+                "精确实体可导出 STEP。显示网格生成失败。",
+            ));
+            ui.label(format!(
+                "{}: {}",
+                language.text("Volume", "体积"),
+                format_volume(unit, exact.solid_volume)
             ));
         }
     }
@@ -9956,7 +10013,8 @@ fn draw_axes_gizmo(
     if resp.dragged() {
         let delta = resp.drag_delta();
         app.camera.orbit(delta.x, delta.y, 0.008);
-        app.bump_scene();
+        app.view_changed();
+        ui.ctx().request_repaint();
     }
     // 点击 → 命中轴则切换到该轴视角
     if resp.clicked() {
@@ -9978,7 +10036,7 @@ fn draw_axes_gizmo(
                     1 => app.set_view(ViewDir::Top),
                     _ => app.set_view(ViewDir::Front),
                 }
-                app.bump_scene();
+                ui.ctx().request_repaint();
             }
         }
     }
@@ -10080,10 +10138,7 @@ fn handle_keys(app: &mut S33DApp, ui: &mut egui::Ui) {
             Mode::Insert3D => app.escape_insert_3d(),
             Mode::OffsetShell => app.cancel_offset_shell(),
             Mode::EquationCurve => app.cancel_equation_curve(),
-            Mode::PickPlane => {
-                app.mode = Mode::Idle;
-                app.bump_scene();
-            }
+            Mode::PickPlane => app.cancel_sketch_plane_pick(),
             Mode::Idle => {
                 // 清除区域/面选择
                 let mut changed = false;

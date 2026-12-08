@@ -28,6 +28,8 @@ pub mod equation_surface;
 pub mod exact_tools;
 #[path = "export_jobs.rs"]
 mod export_jobs;
+#[path = "install_profile.rs"]
+mod install_profile;
 #[path = "model_progress.rs"]
 pub mod model_progress;
 #[cfg(test)]
@@ -142,7 +144,7 @@ impl ProjectViewState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct S33DProjectFile {
+struct S33DProjectFile<D, R> {
     format: String,
     version: u32,
     document: DocumentArchive,
@@ -153,6 +155,9 @@ struct S33DProjectFile {
     show_grid: bool,
     snap_enabled: bool,
     snap_step: f64,
+    drawing: Option<D>,
+    #[serde(default)]
+    references: R,
 }
 
 fn encode_s33d_project(
@@ -164,21 +169,27 @@ fn encode_s33d_project(
     show_grid: bool,
     snap_enabled: bool,
     snap_step: f64,
+    drawing: &crate::drawing2d::Drawing,
+    references: &crate::reference_assets::ReferenceLibrary,
 ) -> Result<String, String> {
     let archive = document.archive();
     let mut shapes = Vec::new();
     for old_id in archive.shape_ids() {
-        let mesh = kernel
-            .tessellate(old_id)
-            .map_err(|error| format!("cannot save geometry {old_id}: {error}"))?;
-        let occt_brep = kernel.exact_shape(old_id).map(|shape| shape.brep.clone());
+        let (mesh, occt_brep) = if let Some(exact) = kernel.exact_shape(old_id) {
+            (exact.mesh.clone(), Some(exact.brep.clone()))
+        } else {
+            let mesh = kernel
+                .tessellate(old_id)
+                .map_err(|error| format!("cannot save geometry {old_id}: {error}"))?;
+            (mesh, None)
+        };
         shapes.push(ArchivedShape {
             old_id,
             mesh,
             occt_brep,
         });
     }
-    serde_json::to_string_pretty(&S33DProjectFile {
+    serde_json::to_string(&S33DProjectFile {
         format: S33D_PROJECT_FORMAT.to_string(),
         version: S33D_PROJECT_VERSION,
         document: archive,
@@ -189,12 +200,59 @@ fn encode_s33d_project(
         show_grid,
         snap_enabled,
         snap_step,
+        drawing: Some(drawing),
+        references,
     })
     .map_err(|error| format!("cannot encode project: {error}"))
 }
 
-fn decode_s33d_project(
+fn archived_subtraction_shapes(archive: &DocumentArchive) -> HashSet<ShapeId> {
+    let mut shapes = HashSet::new();
+    for snapshot in std::iter::once(&archive.current)
+        .chain(&archive.undo_stack)
+        .chain(&archive.redo_stack)
+    {
+        let mut related = Vec::new();
+        let mut descendants = HashMap::<BodyId, Vec<BodyId>>::new();
+        for body in &snapshot.bodies {
+            if matches!(
+                derived_boolean_recipe(&body.feature),
+                Some((DerivedBooleanOp::Subtract, _))
+            ) {
+                related.push(body.id);
+            }
+            if let Feature::Derived {
+                operation:
+                    Some(
+                        DerivedOperation::Copy { source, .. }
+                        | DerivedOperation::Mirror { source, .. },
+                    ),
+                ..
+            } = &body.feature
+            {
+                descendants.entry(*source).or_default().push(body.id);
+            }
+        }
+        let mut visited = HashSet::new();
+        while let Some(id) = related.pop() {
+            if visited.insert(id) {
+                related.extend(descendants.remove(&id).into_iter().flatten());
+            }
+        }
+        shapes.extend(
+            snapshot
+                .bodies
+                .iter()
+                .filter(|body| visited.contains(&body.id))
+                .filter_map(|body| body.shape),
+        );
+    }
+    shapes
+}
+
+fn decode_s33d_project_with_progress(
     text: &str,
+    mut restore_progress: impl FnMut(usize, usize) -> Result<(), String>,
 ) -> Result<
     (
         Document,
@@ -205,11 +263,15 @@ fn decode_s33d_project(
         bool,
         bool,
         f64,
+        crate::drawing2d::Drawing,
+        crate::reference_assets::ReferenceLibrary,
     ),
     String,
 > {
-    let mut file: S33DProjectFile =
-        serde_json::from_str(text).map_err(|error| format!("invalid .s33d file: {error}"))?;
+    let mut file: S33DProjectFile<
+        crate::drawing2d::Drawing,
+        crate::reference_assets::ReferenceLibrary,
+    > = serde_json::from_str(text).map_err(|error| format!("invalid .s33d file: {error}"))?;
     if file.format != S33D_PROJECT_FORMAT {
         return Err("this file is not an S33D project".to_string());
     }
@@ -218,9 +280,23 @@ fn decode_s33d_project(
     }
     let mut kernel = TruckKernel::new();
     let mut shape_map = HashMap::new();
-    for archived in file.shapes {
+    let subtraction_shapes = archived_subtraction_shapes(&file.document);
+    let shape_count = file.shapes.len();
+    for (index, archived) in file.shapes.into_iter().enumerate() {
+        restore_progress(index, shape_count)?;
         let new_id = if let Some(brep) = archived.occt_brep {
-            kernel.restore_exact(&brep).map_err(|error| {
+            let restored = if subtraction_shapes.contains(&archived.old_id) {
+                kernel.restore_exact_subtraction(&brep)
+            } else {
+                kernel.restore_exact(&brep)
+            };
+            let restored = match restored {
+                Err(s33d_kernel::KernelError::SubtractTessellation(detail)) => {
+                    kernel.restore_subtraction_geometry(&brep, &detail)
+                }
+                other => other,
+            };
+            restored.map_err(|error| {
                 format!("Cannot restore exact geometry {}: {error}", archived.old_id)
             })?
         } else {
@@ -228,6 +304,7 @@ fn decode_s33d_project(
         };
         shape_map.insert(archived.old_id, new_id);
     }
+    restore_progress(shape_count, shape_count)?;
     file.document.remap_shapes(&shape_map)?;
     // Display samples are disposable: the saved equation remains authoritative,
     // including snapshots restored later by Undo / Redo.
@@ -263,6 +340,8 @@ fn decode_s33d_project(
         file.show_grid,
         file.snap_enabled,
         file.snap_step,
+        file.drawing.unwrap_or_default(),
+        file.references,
     ))
 }
 
@@ -319,6 +398,49 @@ struct PickGeometry {
     edge_to_chain: HashMap<(usize, usize), usize>,
     projected_edges: Mutex<Option<ProjectedEdgeIndex>>,
     chamfer_sides: Mutex<HashMap<(BodyId, ShapeId, usize, usize), Option<Vec<EdgeSeg>>>>,
+}
+
+pub(crate) struct CachedDisplayMesh {
+    pub(crate) mesh: MeshData,
+    bounds: Option<(glam::Vec3, glam::Vec3)>,
+    outline: std::sync::OnceLock<Vec<[f32; 3]>>,
+}
+
+impl CachedDisplayMesh {
+    fn outline(&self) -> &[[f32; 3]] {
+        self.outline.get_or_init(|| {
+            self.mesh
+                .sharp_edges(25.0)
+                .into_iter()
+                .flat_map(|(a, b)| [self.mesh.positions[a], self.mesh.positions[b]])
+                .collect()
+        })
+    }
+
+    fn intersects_ray(&self, origin: [f64; 3], direction: [f64; 3]) -> bool {
+        let Some((lower, upper)) = self.bounds else {
+            return false;
+        };
+        let mut entry = 0.0_f64;
+        let mut exit = f64::INFINITY;
+        for axis in 0..3 {
+            let lo = f64::from(lower[axis]);
+            let hi = f64::from(upper[axis]);
+            let o = origin[axis];
+            let d = direction[axis];
+            if d == 0.0 {
+                if o < lo || o > hi {
+                    return false;
+                }
+            } else {
+                let a = (lo - o) / d;
+                let b = (hi - o) / d;
+                entry = entry.max(a.min(b));
+                exit = exit.min(a.max(b));
+            }
+        }
+        entry <= exit
+    }
 }
 
 impl PickGeometry {
@@ -613,6 +735,8 @@ impl UiUnit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    #[serde(skip)]
+    pub(crate) profile_read_only: bool,
     pub appearance: crate::appearance::UiAppearance,
     pub last_input_directory: Option<PathBuf>,
     pub last_output_directory: Option<PathBuf>,
@@ -639,6 +763,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            profile_read_only: false,
             appearance: crate::appearance::UiAppearance::GraphiteStudio,
             last_input_directory: None,
             last_output_directory: None,
@@ -851,6 +976,8 @@ fn output_reports_missing_registration(output: &Output) -> bool {
 pub(crate) struct UiStateFile {
     objects_panel_pos_v2: Option<[f32; 2]>,
     pub(crate) settings: AppSettings,
+    #[serde(skip)]
+    install_warning: Option<String>,
 }
 
 const DEBUG_LOG_PATH: &str = "debug/click-log.txt";
@@ -930,7 +1057,7 @@ fn write_ui_state(path: &Path, state: &UiStateFile) -> Result<(), String> {
     }
     let json = serde_json::to_string_pretty(state)
         .map_err(|error| format!("cannot encode S33D settings: {error}"))?;
-    std::fs::write(path, json)
+    project_session::atomic_write(path, json.as_bytes())
         .map_err(|error| format!("cannot save settings to {}: {error}", path.display()))
 }
 
@@ -938,8 +1065,50 @@ pub(crate) fn load_ui_state() -> UiStateFile {
     if cfg!(test) {
         return UiStateFile::default();
     }
-    let stable_path = user_ui_state_path();
-    load_ui_state_from_paths(&stable_path, legacy_ui_state_paths())
+    let marker = std::env::current_exe().map(|exe| exe.with_file_name(install_profile::MARKER));
+    load_desktop_profile(
+        &user_ui_state_path(),
+        legacy_ui_state_paths(),
+        installation_language(),
+        marker,
+    )
+}
+
+fn load_desktop_profile(
+    stable: &Path,
+    legacy: Vec<PathBuf>,
+    language: UiLanguage,
+    marker: std::io::Result<PathBuf>,
+) -> UiStateFile {
+    if let Err(error) = marker.and_then(|path| install_profile::apply(&path, stable, &legacy)) {
+        // Do not implicitly migrate a legacy file over a damaged or unwritable profile.
+        let mut state = std::iter::once(stable)
+            .chain(legacy.iter().map(PathBuf::as_path))
+            .find_map(|path| read_ui_state_with_language(path, language))
+            .unwrap_or_else(|| {
+                let mut state = UiStateFile::default();
+                state.settings.language = language;
+                state
+            });
+        state.settings.recent_projects.clear();
+        state.settings.agent_control_enabled = true;
+        state.settings.profile_read_only = true;
+        state.install_warning = Some(format!(
+            "{}: {error}",
+            state.settings.language.text(
+                "Profile changes are temporary; S33D will retry the installation defaults next time",
+                "用户设置暂时仅在本次运行中生效，下次启动时会重试安装默认设置",
+            )
+        ));
+        return state;
+    }
+    let mut state = load_ui_state_with_language(stable, legacy, language);
+    if let Ok(Some(entries)) =
+        crate::recent_projects::read(&stable.with_file_name("recent_projects.json"))
+    {
+        state.settings.recent_projects = entries;
+    }
+    state
 }
 
 fn load_ui_state_from_paths(
@@ -971,19 +1140,69 @@ fn load_ui_state_with_language(
     state
 }
 
-fn save_ui_state_checked(pos: Option<egui::Pos2>, settings: &AppSettings) -> Result<(), String> {
+fn save_ui_state_checked(
+    pos: Option<egui::Pos2>,
+    settings: &AppSettings,
+    agent_changed: bool,
+) -> Result<(), String> {
     if cfg!(test) {
         return Ok(());
     }
-    let state = UiStateFile {
+    let mut state = UiStateFile {
         objects_panel_pos_v2: pos.map(|pos| [pos.x, pos.y]),
         settings: settings.clone(),
+        ..Default::default()
     };
-    write_ui_state(&user_ui_state_path(), &state)
+    persist_profile(&user_ui_state_path(), &mut state, agent_changed)
+}
+
+fn persist_profile(
+    path: &Path,
+    state: &mut UiStateFile,
+    agent_changed: bool,
+) -> Result<(), String> {
+    if state.settings.profile_read_only {
+        return Err("The profile is read-only until installation defaults can be applied".into());
+    }
+    let recent = path.with_file_name("recent_projects.json");
+    let _lock = crate::recent_projects::lock_history(&recent).map_err(|error| error.to_string())?;
+    if let Ok(Some(entries)) = crate::recent_projects::read(&recent) {
+        state.settings.recent_projects = entries;
+    }
+    // A second window can lack the listening socket or retain an older copy
+    // of the checkbox. Only an explicit Agent settings change owns these fields.
+    if !agent_changed {
+        if let Some(saved) = read_ui_state(path) {
+            state.settings.agent_control_enabled = saved.settings.agent_control_enabled;
+            state.settings.agent_control_port = saved.settings.agent_control_port;
+        }
+    }
+    let mut document: Value = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error.to_string()),
+    };
+    let object = document.as_object_mut().ok_or("Invalid user settings")?;
+    let settings = object
+        .entry("settings")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("Invalid user settings")?;
+    if let Value::Object(known) =
+        serde_json::to_value(&state.settings).map_err(|error| error.to_string())?
+    {
+        settings.extend(known);
+    }
+    object.insert(
+        "objects_panel_pos_v2".into(),
+        json!(state.objects_panel_pos_v2),
+    );
+    let bytes = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
+    project_session::atomic_write(path, &bytes).map_err(|error| error.to_string())
 }
 
 fn save_ui_state(pos: Option<egui::Pos2>, settings: &AppSettings) {
-    let _ = save_ui_state_checked(pos, settings);
+    let _ = save_ui_state_checked(pos, settings, false);
 }
 
 fn append_debug_log(line: &str) {
@@ -1498,7 +1717,8 @@ pub struct S33DApp {
     pub draw3d_tools_open: bool,
     pub scene_version: u64,
     pub applied_version: u64,
-    pub mesh_cache: HashMap<ShapeId, MeshData>,
+    applied_viewport_size: egui::Vec2,
+    pub(crate) mesh_cache: HashMap<ShapeId, CachedDisplayMesh>,
     pick_geometry_cache: HashMap<ShapeId, Arc<PickGeometry>>,
     sketch_reference_cache: HashMap<ShapeId, SketchReferenceGeometry>,
     face_patch_cache: HashMap<ShapeId, Arc<FacePatchTopology>>,
@@ -1578,13 +1798,18 @@ impl S33DApp {
                 Arc::clone(&agent_desktop_lifetime),
             )
         };
-        if desktop
-            && !cfg!(test)
-            && settings.agent_control_enabled
-            && agent_server.address().is_none()
-        {
-            settings.agent_control_enabled = false;
-        }
+        let agent_control_status = if desktop && !cfg!(test) && settings.agent_control_enabled {
+            agent_server.startup_error().map(|error| {
+                format!(
+                    "{}: {error}",
+                    settings
+                        .language
+                        .text("Agent Control could not start", "Agent 控制无法启动")
+                )
+            })
+        } else {
+            None
+        };
         let kernel = TruckKernel::new();
         let doc = Document::new("Untitled Project");
         let scene = SceneData {
@@ -1678,7 +1903,7 @@ impl S33DApp {
             agent_server,
             agent_desktop_lifetime,
             agent_control_port_input,
-            agent_control_status: None,
+            agent_control_status,
             agent_registration_notice: None,
             rename_body_id: None,
             rename_body_text: String::new(),
@@ -1707,7 +1932,11 @@ impl S33DApp {
             show_grid: true,
             hint: "Ready. Press S to start a sketch, double-click a sketch region to select it."
                 .into(),
-            toasts: Vec::new(),
+            toasts: ui_state
+                .install_warning
+                .into_iter()
+                .map(|message| (message, std::time::Instant::now()))
+                .collect(),
             project_name: "Untitled Project".into(),
             project_session: project_session::ProjectSession::default(),
             references: Default::default(),
@@ -1717,6 +1946,7 @@ impl S33DApp {
             draw3d_tools_open: false,
             scene_version: 0,
             applied_version: u64::MAX,
+            applied_viewport_size: egui::Vec2::ZERO,
             mesh_cache: HashMap::new(),
             pick_geometry_cache: HashMap::new(),
             sketch_reference_cache: HashMap::new(),
@@ -1760,6 +1990,39 @@ impl S33DApp {
         save_ui_state(self.objects_panel_pos, &self.settings);
     }
 
+    pub(super) fn record_recent_project(&mut self, project: &Path) {
+        use crate::recent_projects;
+        if !cfg!(test) && !self.settings.profile_read_only {
+            match recent_projects::record(
+                &recent_projects::profile_path(),
+                &self.settings.recent_projects,
+                project,
+            ) {
+                Ok(entries) => {
+                    self.settings.recent_projects = entries;
+                    return;
+                }
+                Err(error) => self.toast(format!(
+                    "{}: {error}",
+                    self.settings
+                        .language
+                        .text("Could not save recent projects", "无法保存最近项目"),
+                )),
+            }
+        }
+        recent_projects::remember(&mut self.settings.recent_projects, project);
+    }
+
+    pub(crate) fn refresh_recent_projects(&mut self) {
+        if !cfg!(test) && !self.settings.profile_read_only {
+            if let Ok(Some(entries)) =
+                crate::recent_projects::read(&crate::recent_projects::profile_path())
+            {
+                self.settings.recent_projects = entries;
+            }
+        }
+    }
+
     /// Visual preference only: retain the document, selections and camera.
     pub fn set_ui_appearance(&mut self, appearance: crate::appearance::UiAppearance) {
         if self.settings.appearance != appearance {
@@ -1769,7 +2032,7 @@ impl S33DApp {
     }
 
     fn save_agent_control_preferences(&mut self) -> bool {
-        match save_ui_state_checked(self.objects_panel_pos, &self.settings) {
+        match save_ui_state_checked(self.objects_panel_pos, &self.settings, true) {
             Ok(()) => true,
             Err(error) => {
                 let message = match self.settings.language {
@@ -1823,8 +2086,6 @@ impl S33DApp {
                 .unwrap_or("Agent Control could not start")
                 .to_string();
             self.agent_server = server;
-            self.settings.agent_control_enabled = false;
-            self.save_agent_control_preferences();
             self.toast(match self.settings.language {
                 UiLanguage::English => format!(
                     "Agent Control could not use port {port}: {error}. The port may be occupied; choose another port in Settings and try again."
@@ -2871,7 +3132,7 @@ impl S33DApp {
         if self.drawing.is_generating() {
             return Err("请等待工程图投影生成完成后再保存。".into());
         }
-        let encoded = encode_s33d_project(
+        encode_s33d_project(
             &self.doc,
             &self.kernel,
             &self.history,
@@ -2880,11 +3141,9 @@ impl S33DApp {
             self.show_grid,
             self.snap_enabled,
             self.snap_step,
-        )?;
-        let mut value: Value = serde_json::from_str(&encoded).map_err(|e| e.to_string())?;
-        value["drawing"] = serde_json::to_value(&self.drawing).map_err(|e| e.to_string())?;
-        value["references"] = serde_json::to_value(&self.references).map_err(|e| e.to_string())?;
-        serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+            &self.drawing,
+            &self.references,
+        )
     }
 
     pub fn new_project(&mut self) {
@@ -2994,20 +3253,24 @@ impl S33DApp {
     }
 
     pub fn load_s33d_project(&mut self, text: &str) -> Result<(), String> {
-        let (doc, kernel, history, selected, camera, show_grid, snap_enabled, snap_step) =
-            decode_s33d_project(text)?;
-        let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-        let references: crate::reference_assets::ReferenceLibrary = match value.get("references") {
-            Some(v) => serde_json::from_value(v.clone()).map_err(|e| e.to_string())?,
-            None => Default::default(),
-        };
+        let (
+            doc,
+            kernel,
+            history,
+            selected,
+            camera,
+            show_grid,
+            snap_enabled,
+            snap_step,
+            drawing,
+            references,
+        ) = decode_s33d_project_with_progress(text, |done, total| {
+            self.report_model_progress(
+                ("Restoring geometry…", "正在恢复几何…"),
+                Some((done, total)),
+            )
+        })?;
         references.validate()?;
-        let drawing = match value.get("drawing").filter(|v| !v.is_null()) {
-            Some(v) => {
-                serde_json::from_value(v.clone()).map_err(|e| format!("invalid drawing: {e}"))?
-            }
-            None => crate::drawing2d::Drawing::default(),
-        };
         self.reset_document_tools();
         self.drawing = drawing;
         self.references = references;
@@ -3018,6 +3281,20 @@ impl S33DApp {
         self.selected = selected;
         self.reset_edit_history_context();
         self.camera = camera;
+        let distance = self.camera.distance();
+        if distance <= self.camera.near || distance >= self.camera.far {
+            let (min, max) = self.visible_model_bounds();
+            let aspect = self.viewport_rect.width() / self.viewport_rect.height();
+            self.camera.fit_output(
+                min,
+                max,
+                if aspect.is_finite() && aspect > 0.0 {
+                    aspect
+                } else {
+                    1.0
+                },
+            );
+        }
         self.show_grid = show_grid;
         self.snap_enabled = snap_enabled;
         self.snap_step = snap_step;
@@ -3049,6 +3326,26 @@ impl S33DApp {
         self.mesh_cache.clear();
         self.section_cache.clear();
         self.set_hint("Project opened");
+        let unmeshed_solids = self
+            .doc
+            .bodies
+            .iter()
+            .filter(|body| {
+                body.shape
+                    .and_then(|shape| self.kernel.exact_shape(shape))
+                    .is_some_and(|shape| shape.mesh_error.is_some())
+            })
+            .count();
+        if unmeshed_solids > 0 {
+            self.toast(match self.settings.language {
+                UiLanguage::English => format!(
+                    "{unmeshed_solids} subtraction bodies have exact geometry available for STEP. Display and mesh export are unavailable."
+                ),
+                UiLanguage::ChineseSimplified => format!(
+                    "{unmeshed_solids} 个差集实体保留了精确几何，可导出 STEP。暂时无法显示或导出网格。"
+                ),
+            });
+        }
         self.mark_project_saved(None);
         self.bump_scene();
         Ok(())
@@ -3859,7 +4156,7 @@ impl S33DApp {
             symmetric: input.symmetric,
             bevel: 0.0,
         };
-        let shape = build_extrude_shape(&mut self.kernel, &sketch, &regions, &feature_params)
+        let shape = build_extrude_shape(&mut self.kernel, &sketch, &regions, &feature_params, true)
             .map_err(|message| Self::agent_fault("geometry_error", message))?;
         let body_id = self.doc.alloc_id();
         let name = Self::agent_name(input.name, format!("Extrude {body_id}"))?;
@@ -4426,7 +4723,7 @@ impl S33DApp {
         if !self.mesh_cache.contains_key(&shape) {
             self.mesh_for(shape);
         }
-        let mesh = self.mesh_cache.get(&shape)?;
+        let mesh = &self.mesh_cache.get(&shape)?.mesh;
         let triangle = face.triangles.get(..3)?;
         targets
             .into_iter()
@@ -4658,7 +4955,10 @@ impl S33DApp {
         if let Some(shape) = self.doc.body(id).and_then(|b| b.shape) {
             let mesh = self.kernel.tessellate(shape).map_err(|e| e.to_string())?;
             for candidate in crate::mesh_cylinders::targets(&mesh, id) {
-                if !targets.iter().any(|t| t.same_wall(&candidate)) {
+                if !targets
+                    .iter()
+                    .any(|t| t.same_wall(&candidate) || t.is_native_match_for_mesh_wall(&candidate))
+                {
                     targets.push(candidate);
                 }
             }
@@ -5561,13 +5861,13 @@ impl S33DApp {
             self.kernel.delete(shape);
             self.mesh_cache.remove(&shape);
         }
-        // Interactive sphere edits must not invoke the native revolve/sewing
-        // pipeline for every keystroke. Apply replaces this display-only mesh
-        // with the validated exact shape before Done can commit it.
+        // Sphere and cylinder previews avoid the native revolve pipeline
+        // during pointer motion and parameter edits. Apply builds the final
+        // analytic solid when the draft calls for one.
         let preview = if params.kind == Primitive3DKind::Sphere {
             sphere_preview_mesh(&params).map(|mesh| self.kernel.insert_mesh(mesh))
         } else {
-            Self::build_insert_3d_shape(&mut self.kernel, &params)
+            Self::build_primitive_3d_shape(&mut self.kernel, &params, true)
         };
         match preview {
             Ok(shape) => {
@@ -5857,10 +6157,19 @@ impl S33DApp {
             self.toast("Place and size the Draw 3D object first");
             return false;
         }
-        let params = self.insert_3d_ctx.as_ref().unwrap().params.unwrap();
-        if params.kind == Primitive3DKind::Sphere
-            && !self.insert_3d_ctx.as_ref().unwrap().parameters_applied
-        {
+        let ctx = self.insert_3d_ctx.as_ref().unwrap();
+        let params = ctx.params.unwrap();
+        let needs_exact = match params.kind {
+            Primitive3DKind::Sphere => true,
+            // Existing faceted cylinders keep their modeled boundary when
+            // edited. Their saved topology is independent of the recipe.
+            Primitive3DKind::Cylinder => ctx
+                .editing_body
+                .and_then(|body| self.doc.body(body)?.shape)
+                .is_none_or(|shape| self.kernel.exact_shape(shape).is_some()),
+            _ => false,
+        };
+        if needs_exact && !ctx.parameters_applied {
             match Self::build_insert_3d_shape(&mut self.kernel, &params) {
                 Ok(shape) => {
                     if let Some(old) = self
@@ -5875,7 +6184,7 @@ impl S33DApp {
                     }
                 }
                 Err(error) => {
-                    self.toast(format!("Cannot apply Sphere: {error}"));
+                    self.toast(format!("Cannot apply {}: {error}", params.kind.name()));
                     return false;
                 }
             }
@@ -5893,6 +6202,14 @@ impl S33DApp {
     fn build_insert_3d_shape(
         kernel: &mut TruckKernel,
         params: &Primitive3DParams,
+    ) -> std::result::Result<ShapeId, String> {
+        Self::build_primitive_3d_shape(kernel, params, false)
+    }
+
+    fn build_primitive_3d_shape(
+        kernel: &mut TruckKernel,
+        params: &Primitive3DParams,
+        faceted_cylinder: bool,
     ) -> std::result::Result<ShapeId, String> {
         if params.position.iter().any(|value| !value.is_finite()) {
             return Err("position must be finite".to_string());
@@ -5935,8 +6252,12 @@ impl S33DApp {
             Primitive3DKind::Cylinder => {
                 let radius = positive(params.radius, "radius")?;
                 let height = positive(params.height, "height")?;
-                let region = Region2D::new(insert_3d_circle([0.0, 0.0], radius, 96));
-                kernel.extrude_region(&region, &top, height)
+                if faceted_cylinder {
+                    let region = Region2D::new(insert_3d_circle([0.0, 0.0], radius, 96));
+                    kernel.extrude_region(&region, &top, height)
+                } else {
+                    extrude_round_profile(kernel, &top, [0.0, 0.0], 0.0, radius, height)
+                }
             }
             Primitive3DKind::Sphere => {
                 let radius = positive(params.radius, "radius")?;
@@ -6173,7 +6494,9 @@ impl S33DApp {
         self.mode = Mode::PickPlane;
         self.set_hint("Choose a sketch plane in the panel or click one in the viewport: XY / YZ / ZX · Esc to cancel");
         // 世界原点 (0,0,0) 对准视口正中央：强制透视 + 斜上方 iso 视角
+        self.saved_camera = Some(self.camera.clone());
         self.camera.ortho = false;
+        self.camera.near = Camera::default().near;
         self.camera.target = glam::Vec3::ZERO;
         let dir = glam::Vec3::new(1.0, 0.82, 1.0).normalize();
         self.camera.eye = dir * 520.0;
@@ -6242,7 +6565,9 @@ impl S33DApp {
         self.sketch_edit_original_doc = None;
         self.sketch_edit_original_selection.clear();
         self.sketch_on_body = None; // 基准面草图：无目标体
-        self.saved_camera = Some(self.camera.clone());
+        if self.mode != Mode::PickPlane || self.saved_camera.is_none() {
+            self.saved_camera = Some(self.camera.clone());
+        }
         self.sketch_reference_snap_key = None;
         self.sketch_marker_projection = None;
         self.mode = Mode::Sketch;
@@ -6520,7 +6845,23 @@ impl S33DApp {
                         Ok(selected) => selected,
                         Err(error) => return self.discard_rebuilt_shapes(rebuilt, error),
                     };
-                    build_extrude_shape(&mut self.kernel, sketch, &selected, &params).map(|shape| {
+                    // Use the pre-edit representation across transient live rebuilds.
+                    let preserve_curves = self
+                        .sketch_edit_original_doc
+                        .as_ref()
+                        .unwrap_or(&self.doc)
+                        .body(body_id)
+                        .and_then(|body| body.shape)
+                        .and_then(|shape| self.kernel.exact_shape(shape))
+                        .is_some();
+                    build_extrude_shape(
+                        &mut self.kernel,
+                        sketch,
+                        &selected,
+                        &params,
+                        preserve_curves,
+                    )
+                    .map(|shape| {
                         (
                             shape,
                             Feature::Extrude {
@@ -6920,6 +7261,12 @@ impl S33DApp {
         if let Some(cam) = self.saved_camera.take() {
             self.camera = cam;
         }
+    }
+
+    pub(crate) fn cancel_sketch_plane_pick(&mut self) {
+        self.restore_view();
+        self.mode = Mode::Idle;
+        self.bump_scene();
     }
 
     pub fn set_sketch_tool(&mut self, tool: SketchTool) {
@@ -7541,17 +7888,19 @@ impl S33DApp {
                 }
             }
         } else {
-            for region in &ctx.regions {
-                match self.kernel.extrude_region(region, &cutter_plane, depth) {
-                    Ok(id) => shapes.push(id),
-                    Err(e) => {
-                        for shape in shapes {
-                            self.kernel.delete(shape);
-                        }
-                        self.toast(format!("Extrude failed: {e}"));
-                        self.mode = Mode::Idle;
-                        return;
-                    }
+            match extrude_sketch_regions(
+                &mut self.kernel,
+                &sk,
+                &ctx.regions,
+                &cutter_plane,
+                depth,
+                !ctx.pocket,
+            ) {
+                Ok(extrusions) => shapes = extrusions,
+                Err(error) => {
+                    self.toast(format!("Extrude failed: {error}"));
+                    self.mode = Mode::Idle;
+                    return;
                 }
             }
         }
@@ -7648,7 +7997,7 @@ impl S33DApp {
             };
             // The same through range was already used to build the cutter.
             // Never rebuild it a second time from display-mesh boundaries.
-            match self.kernel.boolean_subtract(tshape, cutter) {
+            match self.kernel.subtract_feature(tshape, cutter) {
                 Ok(result) => {
                     self.kernel.delete(cutter);
                     // 注意：不删除 tshape——undo 快照仍引用它
@@ -8158,6 +8507,43 @@ impl S33DApp {
         if self.queue_model_command(("Boolean", "布尔运算"), Self::apply_boolean_pair) {
             return;
         }
+        self.finish_boolean_pair(false);
+    }
+
+    pub fn can_apply_subtraction_mesh_copy(&self) -> bool {
+        let Some(BooleanCtx {
+            op: BoolOp::Subtract,
+            target: Some(target),
+            tool: Some(tool),
+            ..
+        }) = self.boolean_ctx.as_ref()
+        else {
+            return false;
+        };
+        let operands = [*target, *tool].map(|id| {
+            self.body(id)
+                .and_then(|body| body.shape)
+                .and_then(|shape| self.kernel.exact_shape(shape))
+        });
+        operands.iter().any(Option::is_some)
+            && operands
+                .into_iter()
+                .flatten()
+                .all(|shape| shape.mesh_error.is_none())
+    }
+
+    pub fn apply_subtraction_mesh_copy(&mut self) {
+        if self.can_apply_subtraction_mesh_copy()
+            && !self.queue_model_command(
+                ("Subtract as Mesh", "生成差集网格副本"),
+                Self::apply_subtraction_mesh_copy,
+            )
+        {
+            self.finish_boolean_pair(true);
+        }
+    }
+
+    fn finish_boolean_pair(&mut self, mesh_copy: bool) {
         let Some(ctx) = self.boolean_ctx.clone() else {
             return;
         };
@@ -8168,10 +8554,23 @@ impl S33DApp {
             self.toast("Select both Boolean objects before applying");
             return;
         };
-        if self.run_boolean(ctx.op, target, tool, ctx.keep_originals) {
+        if self.run_boolean(
+            ctx.op,
+            target,
+            tool,
+            ctx.keep_originals || mesh_copy,
+            mesh_copy,
+        ) {
             self.mode = Mode::Idle;
             self.boolean_ctx = None;
-            self.set_hint(format!("{} complete", ctx.op.name()));
+            if mesh_copy {
+                self.set_hint(self.settings.language.text(
+                    "Subtraction mesh copy created. Both original objects were kept.",
+                    "已生成差集网格副本，并保留两个原对象。",
+                ));
+            } else {
+                self.set_hint(format!("{} complete", ctx.op.name()));
+            }
         } else {
             self.set_hint(format!(
                 "{} failed; operands kept for adjustment or retry",
@@ -8348,6 +8747,7 @@ impl S33DApp {
         target: BodyId,
         tool: BodyId,
         keep_originals: bool,
+        mesh_copy: bool,
     ) -> bool {
         let target_body = self.body(target).cloned();
         let tool_body = self.body(tool).cloned();
@@ -8369,11 +8769,32 @@ impl S33DApp {
         };
         let result = match op {
             BoolOp::Union => self.kernel.boolean_union(a, b),
+            BoolOp::Subtract if mesh_copy => self.kernel.subtract_as_mesh(a, b),
             BoolOp::Subtract => self.kernel.boolean_subtract(a, b),
             BoolOp::Intersect => self.kernel.boolean_intersect(a, b),
         };
         match result {
             Ok(shape) => {
+                let mut detail = String::new();
+                if op == BoolOp::Subtract {
+                    if let Some(count) = self
+                        .kernel
+                        .subtraction_solid_count(shape)
+                        .filter(|&n| n > 1)
+                    {
+                        detail.push_str(&format!(
+                            " ({count} {})",
+                            self.settings.language.text("separate solids", "个分离实体")
+                        ));
+                    }
+                    if mesh_copy {
+                        detail.push_str(
+                            self.settings
+                                .language
+                                .text(" (approximate mesh copy)", "（近似网格副本）"),
+                        );
+                    }
+                }
                 let id = self.doc.alloc_id();
                 self.begin_document_change();
                 if !keep_originals {
@@ -8386,11 +8807,20 @@ impl S33DApp {
                 }
                 self.doc.add_body(Body {
                     id,
-                    name: format!("Body {id} ({})", op.name().to_lowercase()),
+                    name: if mesh_copy {
+                        format!("Body {id} (subtract mesh copy)")
+                    } else {
+                        format!("Body {id} ({})", op.name().to_lowercase())
+                    },
                     kind: BodyKind::Solid,
                     feature: Feature::Derived {
-                        source: format!("{} of {} and {}", op.name(), target, tool),
-                        operation: Some(DerivedOperation::Boolean {
+                        source: if mesh_copy {
+                            format!("Subtraction mesh copy of {target} and {tool}")
+                        } else {
+                            format!("{} of {} and {}", op.name(), target, tool)
+                        },
+                        // A mesh copy is a snapshot with the chosen precision.
+                        operation: (!mesh_copy).then(|| DerivedOperation::Boolean {
                             op: match op {
                                 BoolOp::Union => DerivedBooleanOp::Union,
                                 BoolOp::Subtract => DerivedBooleanOp::Subtract,
@@ -8412,7 +8842,7 @@ impl S33DApp {
                 self.hover_body = None;
                 self.mesh_cache.clear();
                 self.toast(format!(
-                    "{} done{}",
+                    "{} done{detail}{}",
                     op.name(),
                     if keep_originals {
                         " (originals kept)"
@@ -8421,7 +8851,7 @@ impl S33DApp {
                     }
                 ));
                 self.record_history(format!(
-                    "{} \"{}\" + \"{}\" -> object {}{}",
+                    "{} \"{}\" + \"{}\" -> object {}{detail}{}",
                     op.name(),
                     target_body.name,
                     tool_body.name,
@@ -8436,7 +8866,31 @@ impl S33DApp {
                 true
             }
             Err(e) => {
-                self.toast(format!("Boolean failed: {e}"));
+                let language = self.settings.language;
+                self.toast(match e {
+                    s33d_kernel::KernelError::SubtractNoMaterial => language
+                        .text(
+                            "Subtract did not remove any material. Both operands were kept.",
+                            "差集未切除材料，已保留两个原对象。",
+                        )
+                        .to_owned(),
+                    s33d_kernel::KernelError::SubtractRemovedTarget => language
+                        .text(
+                            "Subtract would remove the entire target. Both operands were kept.",
+                            "差集会完全切除目标，已保留两个原对象。",
+                        )
+                        .to_owned(),
+                    s33d_kernel::KernelError::SubtractTessellation(detail) if !mesh_copy => {
+                        format!(
+                            "{} {detail}",
+                            language.text(
+                                "Unable to mesh the exact cut. Both operands were kept.",
+                                "精确差集无法生成合格网格，已保留两个原对象。",
+                            ),
+                        )
+                    }
+                    _ => format!("Boolean failed: {e}"),
+                });
                 false
             }
         }
@@ -9862,13 +10316,30 @@ impl S33DApp {
 
     pub fn set_view(&mut self, view: crate::camera::ViewDir) {
         self.camera.set_view(view);
+        self.view_changed();
     }
 
     pub fn toggle_projection(&mut self) -> bool {
-        self.camera.toggle_projection()
+        let ortho = self.camera.toggle_projection();
+        self.view_changed();
+        ortho
     }
 
-    pub fn recenter_view(&mut self) {
+    pub(crate) fn view_changed(&mut self) {
+        self.last_hover_query = None;
+        // These tools build screen-sized or camera-facing geometry. The
+        // ordinary CAD view can reuse the current mesh and selection buffers.
+        if self.mode != Mode::Idle
+            || self.face_pick.is_some()
+            || self.selected_edge.is_some()
+            || (self.align_active && self.axis_align.enabled)
+            || (self.gizmo == Some(GizmoMode::Rotate) && self.rotate_custom_axis.is_some())
+        {
+            self.bump_scene();
+        }
+    }
+
+    fn visible_model_bounds(&self) -> (glam::Vec3, glam::Vec3) {
         // Use document visibility, not the kernel arena (which also holds
         // hidden inputs, deleted objects and undo/preview geometry).
         let mut min = glam::Vec3::splat(f32::INFINITY);
@@ -9905,9 +10376,14 @@ impl S33DApp {
             min = glam::Vec3::splat(-50.0);
             max = glam::Vec3::splat(50.0);
         }
+        (min, max)
+    }
+
+    pub fn recenter_view(&mut self) {
+        let (min, max) = self.visible_model_bounds();
         let aspect = self.viewport_rect.width() / self.viewport_rect.height();
         self.camera.recenter(min, max, aspect);
-        self.bump_scene();
+        self.view_changed();
     }
 
     pub fn fit_view(&mut self) {
@@ -9932,29 +10408,21 @@ impl S33DApp {
             self.camera.up = glam::Vec3::Y;
         }
         self.camera.fit(center, radius);
+        self.view_changed();
     }
 
     // ================= 场景组装 =================
 
-    /// 每帧：若场景版本变化，重建 CPU 侧 SceneData。
-    pub fn refresh_scene(&mut self) {
-        if self.scene_version == self.applied_version {
-            return;
-        }
+    fn build_viewport_grid(&self, scene: &mut SceneData) {
         let appearance = self.settings.appearance;
         let palette = appearance.palette();
-        let theme_line = |original: [f32; 3], replacement: egui::Color32| {
+        let theme_line = |original, replacement| {
             if appearance.is_original() {
                 original
             } else {
                 crate::appearance::rgb(replacement)
             }
         };
-        let mut scene = SceneData::default();
-        scene.show_grid = self.show_grid;
-        scene.camera = Some(self.camera.clone());
-        scene.version = self.scene_version;
-
         // Layered CAD grid based on Super3D: normal modeling uses the world XZ
         // plane; sketching switches to a local grid on the active sketch plane.
         // PickPlane mode still hides it so the three datum choices stay clear.
@@ -10084,6 +10552,44 @@ impl S33DApp {
                 }
             }
         }
+    }
+
+    /// 每帧：若场景版本变化，重建 CPU 侧 SceneData。
+    pub fn refresh_scene(&mut self) {
+        let viewport_size = self.viewport_rect.size();
+        if self.scene_version == self.applied_version {
+            let mut scene = self.scene.lock().unwrap();
+            if scene.camera.as_ref() == Some(&self.camera)
+                && viewport_size == self.applied_viewport_size
+            {
+                return;
+            }
+            scene.camera = Some(self.camera.clone());
+            if scene.show_grid {
+                let mut grid = SceneData::default();
+                self.build_viewport_grid(&mut grid);
+                scene.grid_minor_lines = grid.grid_minor_lines;
+                scene.grid_major_lines = grid.grid_major_lines;
+                scene.grid_axis_lines = grid.grid_axis_lines;
+                scene.grid_version = scene.grid_version.wrapping_add(1);
+            }
+            self.applied_viewport_size = viewport_size;
+            return;
+        }
+        let appearance = self.settings.appearance;
+        let palette = appearance.palette();
+        let theme_line = |original: [f32; 3], replacement: egui::Color32| {
+            if appearance.is_original() {
+                original
+            } else {
+                crate::appearance::rgb(replacement)
+            }
+        };
+        let mut scene = SceneData::default();
+        scene.show_grid = self.show_grid;
+        scene.camera = Some(self.camera.clone());
+        scene.version = self.scene_version;
+        self.build_viewport_grid(&mut scene);
         // 基准面（PickPlane 模式）：三个同尺寸的半透明平面在原点组成清晰的
         // 三维参考角。配色对应平面法线轴：YZ→红(X)、ZX→绿(Y)、XY→蓝(Z)。
         if self.mode == Mode::PickPlane {
@@ -10468,11 +10974,11 @@ impl S33DApp {
             // Super3D-style feature outlines: keep unselected edges subdued,
             // while selected/hovered bodies get a clear orange contour.
             if mesh.positions.len() <= 200_000 {
-                let mut positions = Vec::new();
-                for (a, b) in mesh.sharp_edges(25.0) {
-                    positions.push(mesh.positions[a]);
-                    positions.push(mesh.positions[b]);
-                }
+                let positions = self
+                    .mesh_cache
+                    .get(&shape)
+                    .map(|cached| cached.outline().to_vec())
+                    .unwrap_or_default();
                 if !positions.is_empty() {
                     scene.body_edge_lines.push(SceneLines {
                         positions,
@@ -11097,13 +11603,18 @@ impl S33DApp {
 
         *self.scene.lock().unwrap() = scene;
         self.applied_version = self.scene_version;
+        self.applied_viewport_size = viewport_size;
     }
 
-    fn mesh_for(&mut self, shape: ShapeId) -> MeshData {
-        if let Some(m) = self.mesh_cache.get(&shape) {
-            return m.clone();
-        }
-        if let Ok(m) = self.kernel.tessellate(shape) {
+    pub(crate) fn mesh_for(&mut self, shape: ShapeId) -> MeshData {
+        self.cached_display_mesh(shape)
+            .map(|cached| cached.mesh.clone())
+            .unwrap_or_default()
+    }
+
+    fn cached_display_mesh(&mut self, shape: ShapeId) -> Option<&CachedDisplayMesh> {
+        if !self.mesh_cache.contains_key(&shape) {
+            let m = self.kernel.tessellate(shape).ok()?;
             self.face_patch_cache.remove(&shape);
             // 焊接重复顶点 + 按面夹角分组平滑法线（CAD 硬边）：
             // 弧面条带间（约 5°）法线平滑，顶/底面与侧面（90°）保持硬边，
@@ -11141,10 +11652,16 @@ impl S33DApp {
                 };
                 m.weld_hard(1e-5, 35.0)
             };
-            self.mesh_cache.insert(shape, m.clone());
-            return m;
+            self.mesh_cache.insert(
+                shape,
+                CachedDisplayMesh {
+                    bounds: m.bounds(),
+                    mesh: m,
+                    outline: Default::default(),
+                },
+            );
         }
-        MeshData::default()
+        self.mesh_cache.get(&shape)
     }
 
     pub fn shape_measurements(
@@ -11157,6 +11674,11 @@ impl S33DApp {
         let mesh = self.kernel.tessellate(shape).ok()?;
         let (min, max) = mesh.bounds()?;
         let (area, volume) = crate::ui::mesh_surface_area_and_volume(&mesh);
+        let volume = self
+            .kernel
+            .exact_shape(shape)
+            .filter(|exact| exact.solid_count > 0 && exact.solid_volume > 0.0)
+            .map_or(volume, |exact| exact.solid_volume);
         let value = (min, max, area, volume);
         self.measurement_cache.insert(shape, value);
         Some(value)
@@ -11229,7 +11751,7 @@ impl S33DApp {
                 let scroll = response.ctx.input(|i| i.raw_scroll_delta.y);
                 if scroll != 0.0 {
                     self.camera.zoom(scroll / 100.0);
-                    self.bump_scene();
+                    self.view_changed();
                 }
                 return;
             }
@@ -11344,11 +11866,11 @@ impl S33DApp {
                 });
             }
             self.camera.orbit(delta.x, delta.y, 0.008);
-            self.bump_scene();
+            self.view_changed();
         } else if response.dragged_by(egui::PointerButton::Secondary) {
             let delta = response.drag_delta();
             self.camera.pan(delta.x, delta.y);
-            self.bump_scene();
+            self.view_changed();
         } else {
             self.cam_drag = None;
         }
@@ -11356,7 +11878,7 @@ impl S33DApp {
         let scroll = response.ctx.input(|i| i.raw_scroll_delta.y);
         if scroll != 0.0 {
             self.camera.zoom(scroll / 100.0);
-            self.bump_scene();
+            self.view_changed();
         }
         // 左键点击
         if response.clicked() {
@@ -11842,6 +12364,12 @@ impl S33DApp {
             .collect();
         let mut best = None;
         for (body_id, shape) in &solids {
+            if !self
+                .cached_display_mesh(*shape)
+                .is_some_and(|mesh| mesh.intersects_ray(ro, rd))
+            {
+                continue;
+            }
             let geometry = self.picking_geometry(*shape);
             let m = &geometry.mesh;
             if m.is_empty() {
@@ -11977,6 +12505,21 @@ impl S33DApp {
                     .map_err(|e| format!("{name} failed on interior corner: {e}"));
             }
         }
+        if let Some(cutter) = self
+            .kernel
+            .exact_circular_edge_cutter(base, &kernel_segments, chamfer, fillet)
+            .map_err(|e| format!("Cutter failed: {e}"))?
+        {
+            let result = self
+                .report_model_progress(("Applying edge treatment…", "正在计算棱边结果…"), None)
+                .and_then(|()| {
+                    self.kernel
+                        .subtract_feature(base, cutter)
+                        .map_err(|e| format!("{name} failed on circular rim: {e}"))
+                });
+            self.kernel.delete(cutter);
+            return result.map(|shape| (shape, segments.len()));
+        }
         let mut continuous_kind = "circular";
         let mut continuous_cutter = self
             .kernel
@@ -11993,10 +12536,9 @@ impl S33DApp {
         if let Some(cutter_mesh) = continuous_cutter {
             self.report_model_progress(("Applying edge treatment…", "正在计算棱边结果…"), None)?;
             let cutter = self.kernel.insert_mesh(cutter_mesh);
-            let shape = self
-                .kernel
-                .boolean_subtract(base, cutter)
-                .map_err(|e| format!("{name} failed on {continuous_kind}: {e}"))?;
+            let result = self.kernel.subtract_feature(base, cutter);
+            self.kernel.delete(cutter);
+            let shape = result.map_err(|e| format!("{name} failed on {continuous_kind}: {e}"))?;
             return Ok((shape, segments.len()));
         }
 
@@ -12097,7 +12639,7 @@ impl S33DApp {
         if compound_ok {
             let shape = self
                 .kernel
-                .boolean_subtract(base, compound)
+                .subtract_feature(base, compound)
                 .map_err(|e| format!("{name} failed on the combined edge chain: {e}"))?;
             return Ok((shape, fallback_segments.len()));
         }
@@ -12111,7 +12653,7 @@ impl S33DApp {
             )?;
             shape = self
                 .kernel
-                .boolean_subtract(shape, cutter)
+                .subtract_feature(shape, cutter)
                 .map_err(|e| format!("{name} failed on segment: {e}"))?;
         }
         Ok((shape, fallback_segments.len()))
@@ -12241,7 +12783,7 @@ impl S33DApp {
                     .mitered_hole_chamfer_cutter(&rim_segments, &selected, distance)
                     .map_err(|e| e.to_string())?;
                 let cutter = self.kernel.insert_mesh(cutter);
-                let result = self.kernel.boolean_subtract(source, cutter);
+                let result = self.kernel.subtract_feature(source, cutter);
                 self.kernel.delete(cutter);
                 let shape = result.map_err(|e| format!("Could not join hole-rim chamfers: {e}"))?;
                 let normalized = picked.iter().map(|&i| rim[i].clone()).collect::<Vec<_>>();
@@ -13560,13 +14102,13 @@ impl S33DApp {
                 return;
             }
             let pick_tool = sketch.tool == SketchTool::Pick;
+            let tolerance = snap_radius.max((self.snap_step * 1.2).max(1.5));
             if begin_drag {
                 // Pen is a continuous drawing mode, even when a new stroke
                 // starts on an existing outline or one of its key points.
                 if sketch.tool == SketchTool::Freehand {
                     sketch.begin_freehand(local, snap_radius * 0.15);
                 } else {
-                    let tolerance = snap_radius.max((self.snap_step * 1.2).max(1.5));
                     sketch.begin_entity_drag(local, tolerance, additive);
                 }
                 self.bump_scene();
@@ -13588,7 +14130,7 @@ impl S33DApp {
                     snap_radius,
                 )
             };
-            sketch.pointer_down_with_additive(point, self.snap_step, additive);
+            sketch.pointer_down_with_tolerance(point, self.snap_step, tolerance, additive);
             if pick_tool && !begin_drag {
                 sketch.cancel_drag();
             }
@@ -13734,8 +14276,13 @@ impl S33DApp {
             .collect();
         let mut best: Option<(BodyId, f64)> = None;
         for (id, shape) in solids {
-            let mesh = self.mesh_for(shape);
-            if let Some(d) = ray_mesh_intersect(ro, rd, &mesh) {
+            let Some(mesh) = self
+                .cached_display_mesh(shape)
+                .filter(|mesh| mesh.intersects_ray(ro, rd))
+            else {
+                continue;
+            };
+            if let Some(d) = ray_mesh_intersect(ro, rd, &mesh.mesh) {
                 if best.map(|(_, bd)| d < bd).unwrap_or(true) {
                     best = Some((id, d));
                 }
@@ -13754,16 +14301,61 @@ impl S33DApp {
             );
             return;
         }
-        let mut plane = PlaneDef::from_normal([
-            face.normal[0] as f64,
-            face.normal[1] as f64,
-            face.normal[2] as f64,
-        ]);
-        plane.origin = [
-            face.center[0] as f64,
-            face.center[1] as f64,
-            face.center[2] as f64,
-        ];
+        let precise_plane = self
+            .body(face.body_id)
+            .and_then(|body| body.shape)
+            .map(|shape| self.mesh_for(shape))
+            .and_then(|mesh| {
+                let fallback_normal =
+                    glam::DVec3::from_array(face.normal.map(f64::from)).normalize_or_zero();
+                let mut weighted_normal = glam::DVec3::ZERO;
+                let mut weighted_centroid = glam::DVec3::ZERO;
+                let mut total_area = 0.0_f64;
+                for tri in face.triangles.chunks_exact(3) {
+                    let p0 = glam::DVec3::from_array(
+                        mesh.positions.get(tri[0] as usize)?.map(f64::from),
+                    );
+                    let p1 = glam::DVec3::from_array(
+                        mesh.positions.get(tri[1] as usize)?.map(f64::from),
+                    );
+                    let p2 = glam::DVec3::from_array(
+                        mesh.positions.get(tri[2] as usize)?.map(f64::from),
+                    );
+                    let cross = (p1 - p0).cross(p2 - p0);
+                    let area = cross.length() * 0.5;
+                    if area.is_finite() && area > 0.0 {
+                        let signed = if cross.dot(fallback_normal) < 0.0 {
+                            -cross
+                        } else {
+                            cross
+                        };
+                        weighted_normal += signed;
+                        weighted_centroid += (p0 + p1 + p2) * (area / 3.0);
+                        total_area += area;
+                    }
+                }
+                if total_area <= 1e-12 || weighted_normal.length_squared() <= 1e-24 {
+                    return None;
+                }
+                let n = weighted_normal.normalize();
+                let c = weighted_centroid / total_area;
+                let mut plane = PlaneDef::from_normal(n.to_array());
+                plane.origin = c.to_array();
+                Some(plane)
+            });
+        let plane = precise_plane.unwrap_or_else(|| {
+            let mut plane = PlaneDef::from_normal([
+                face.normal[0] as f64,
+                face.normal[1] as f64,
+                face.normal[2] as f64,
+            ]);
+            plane.origin = [
+                face.center[0] as f64,
+                face.center[1] as f64,
+                face.center[2] as f64,
+            ];
+            plane
+        });
         self.toast(format!("Sketch on face of body {}", face.body_id));
         self.record_history(format!("Sketch on face of body {}", face.body_id));
         self.face_pick = None; // 面已成为草图平面，清除高亮避免遮挡
@@ -13785,8 +14377,13 @@ impl S33DApp {
         // 1. 最近命中三角形
         let mut best: Option<(BodyId, ShapeId, usize, f64)> = None;
         for (id, shape) in &solids {
-            let mesh = self.mesh_for(*shape);
-            if let Some((tri, d)) = ray_mesh_tri(ro, rd, &mesh) {
+            let Some(mesh) = self
+                .cached_display_mesh(*shape)
+                .filter(|mesh| mesh.intersects_ray(ro, rd))
+            else {
+                continue;
+            };
+            if let Some((tri, d)) = ray_mesh_tri(ro, rd, &mesh.mesh) {
                 if best.map(|(_, _, _, bd)| d < bd).unwrap_or(true) {
                     best = Some((*id, *shape, tri, d));
                 }
@@ -13859,8 +14456,10 @@ impl S33DApp {
         if patch.is_empty() {
             return None;
         }
-        // 3. patch 中心与三角形索引
-        let mut center = glam::Vec3::ZERO;
+        // 3. patch 中心与三角形索引（使用双精度累加，防止数万顶点大平面 f32 大数吃小数偏移）
+        let mut center = glam::DVec3::ZERO;
+        let mut weighted_normal = glam::DVec3::ZERO;
+        let ref_normal = glam::DVec3::from_array(n0.to_array().map(f64::from));
         let mut count = 0usize;
         let mut tris: Vec<u32> = Vec::new();
         let mut area_mm2 = 0.0_f64;
@@ -13870,24 +14469,33 @@ impl S33DApp {
             let mut points = [glam::DVec3::ZERO; 3];
             for (slot, &vi) in triangle.iter().enumerate() {
                 let point = *mesh.positions.get(vi as usize)?;
-                center += glam::Vec3::from_array(point);
-                points[slot] = glam::DVec3::from_array(point.map(f64::from));
+                let p64 = glam::DVec3::from_array(point.map(f64::from));
+                center += p64;
+                points[slot] = p64;
                 count += 1;
             }
-            area_mm2 += (points[1] - points[0])
-                .cross(points[2] - points[0])
-                .length()
-                * 0.5;
+            let cross = (points[1] - points[0]).cross(points[2] - points[0]);
+            if cross.dot(ref_normal) < 0.0 {
+                weighted_normal -= cross;
+            } else {
+                weighted_normal += cross;
+            }
+            area_mm2 += cross.length() * 0.5;
         }
         if !area_mm2.is_finite() || area_mm2 <= 1e-12 {
             return None;
         }
-        center /= count.max(1) as f32;
+        center /= count.max(1) as f64;
+        let final_normal = if cylinder.is_none() && weighted_normal.length_squared() > 1e-24 {
+            weighted_normal.normalize().as_vec3()
+        } else {
+            n0
+        };
         Some((
             FaceHit {
                 body_id,
-                normal: n0.to_array(),
-                center: center.to_array(),
+                normal: final_normal.to_array(),
+                center: center.as_vec3().to_array(),
                 triangles: tris,
                 area_mm2,
             },
@@ -13980,23 +14588,47 @@ impl S33DApp {
             .filter(|b| b.visible)
             .filter_map(|b| self.profile_sketch(b.id).map(|sk| (b.id, sk.plane)))
             .collect();
-        let mut best: Option<(BodyId, usize, f64)> = None;
+        let region_net_area = |r: &Region2D| -> f64 {
+            (s33d_kernel::region::signed_area(&r.outer).abs()
+                - r.holes
+                    .iter()
+                    .map(|h| s33d_kernel::region::signed_area(h).abs())
+                    .sum::<f64>())
+            .max(0.0)
+        };
+        let mut best: Option<(BodyId, usize, f64, f64)> = None;
         for (id, plane) in sketches {
             let regions = self.regions_of(id);
             let Some(hit) = ray_plane_intersect(ro, rd, &plane) else {
                 continue;
             };
             let (u, v) = plane.to_local(hit);
+            let d = dist3(hit, ro);
             for (i, r) in regions.iter().enumerate() {
                 if s33d_model::point_in_region([u, v], r) {
-                    let d = dist3(hit, ro);
-                    if best.map(|(_, _, bd)| d < bd).unwrap_or(true) {
-                        best = Some((id, i, d));
+                    let area = region_net_area(r);
+                    let replace = match best {
+                        None => true,
+                        Some((best_id, _, bd, b_area)) => {
+                            if d + 0.05 < bd {
+                                true
+                            } else if bd + 0.05 < d {
+                                false
+                            } else if (area - b_area).abs() > b_area.max(area) * 1e-4 + 1e-6 {
+                                // Coplanar sketches on the same surface: smallest enclosing region wins.
+                                area < b_area
+                            } else {
+                                id > best_id
+                            }
+                        }
+                    };
+                    if replace {
+                        best = Some((id, i, d, area));
                     }
                 }
             }
         }
-        best.map(|(id, i, d)| (id, i, d))
+        best.map(|(id, i, d, _)| (id, i, d))
     }
     fn pick_body(&mut self, pos: egui::Pos2, rect: egui::Rect, additive: bool) {
         if let Some(id) = self.pick_body_id(pos, rect) {
@@ -14190,7 +14822,7 @@ impl S33DApp {
 
 /// egui's bundled fonts do not contain CJK glyphs. Keep the bundled Latin
 /// faces first (so the existing visual proportions stay unchanged) and add a
-/// Windows CJK face as the last-resort glyph source for both UI font families.
+/// system CJK face or bundled Noto Sans SC as the fallback for both UI families.
 fn install_ui_fonts(ctx: &egui::Context) {
     ctx.set_fonts(load_ui_fonts());
 }
@@ -14203,20 +14835,19 @@ pub(crate) fn load_ui_fonts() -> egui::FontDefinitions {
     ];
     let mut fonts = egui::FontDefinitions::default();
 
-    let cjk_name = cjk_candidates
+    let cjk_face = cjk_candidates
         .iter()
         .find_map(|path| std::fs::read(path).ok())
-        .map(|bytes| {
-            let name = "s33d-cjk-fallback".to_owned();
-            fonts
-                .font_data
-                .insert(name.clone(), egui::FontData::from_owned(bytes).into());
-            name
-        });
-    if let Some(name) = cjk_name.as_ref() {
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            fonts.families.entry(family).or_default().push(name.clone());
-        }
+        .map(egui::FontData::from_owned)
+        .unwrap_or_else(|| egui::FontData::from_static(crate::sketch_text::NOTO));
+    let cjk_name = "s33d-cjk-fallback".to_owned();
+    fonts.font_data.insert(cjk_name.clone(), cjk_face.into());
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .push(cjk_name.clone());
     }
 
     // Calculator math glyphs must not fall through to a CJK face: symbols
@@ -16153,6 +16784,8 @@ mod gizmo_tests {
             planar_faces: vec![true],
             face_count: 1,
             solid_count: 0,
+            solid_volume: 0.0,
+            mesh_error: None,
         };
         for depth in [3.0, -3.0] {
             let mesh = exact_tools::face_preview_mesh(&input, 0, [0., 0., 1.], depth, 1.0).unwrap();
@@ -16563,6 +17196,14 @@ mod gizmo_tests {
         }
     }
 
+    fn use_legacy_cylinder_shape(app: &mut S33DApp, id: BodyId) {
+        let Feature::Primitive3D { params } = app.doc.body(id).unwrap().feature.clone() else {
+            unreachable!()
+        };
+        let shape = S33DApp::build_primitive_3d_shape(&mut app.kernel, &params, true).unwrap();
+        app.doc.body_mut(id).unwrap().shape = Some(shape);
+    }
+
     #[test]
     fn thread_double_click_picker_selects_whole_mesh_cylinder_not_caps() {
         let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
@@ -16574,6 +17215,7 @@ mod gizmo_tests {
         )["id"]
             .as_u64()
             .unwrap();
+        use_legacy_cylinder_shape(&mut app, id);
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
         app.camera.eye = glam::Vec3::new(20., 5., 0.);
         app.camera.target = glam::Vec3::new(0., 5., 0.);
@@ -16913,6 +17555,7 @@ mod gizmo_tests {
         )["id"]
             .as_u64()
             .unwrap();
+        use_legacy_cylinder_shape(&mut app, id);
         app.selected = vec![id];
         app.copy_selected();
         app.delete_selected();
@@ -17204,6 +17847,8 @@ mod gizmo_tests {
             app.show_grid,
             app.snap_enabled,
             app.snap_step,
+            &app.drawing,
+            &app.references,
         )
         .unwrap();
         app.load_s33d_project(&project).unwrap();
@@ -17668,6 +18313,7 @@ mod gizmo_tests {
                 agent_control_port: 53_434,
                 ..AppSettings::default()
             },
+            ..Default::default()
         };
         write_ui_state(&legacy_path, &state).unwrap();
 
@@ -17954,6 +18600,133 @@ mod gizmo_tests {
     }
 
     #[test]
+    fn viewport_navigation_updates_camera_and_grid_without_rebuilding_solids() {
+        let mut app = S33DApp::from_ui_state(UiStateFile::default(), false);
+        app.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1920.0, 1080.0));
+        let project = std::env::var_os("S33D_NAVIGATION_QA_PROJECT");
+        if let Some(path) = &project {
+            let text = std::fs::read_to_string(path).unwrap();
+            app.load_s33d_project(&text).unwrap();
+        } else {
+            let profile =
+                s33d_kernel::Region2D::new(vec![[0., 0.], [80., 0.], [80., 40.], [0., 40.]]);
+            let shape = app
+                .kernel
+                .extrude_region(&profile, &PlaneDef::from_normal([0., 1., 0.]), 25.)
+                .unwrap();
+            let id = app.doc.alloc_id();
+            app.doc.add_body(Body {
+                id,
+                name: "Navigation box".into(),
+                kind: BodyKind::Solid,
+                shape: Some(shape),
+                feature: Feature::Imported {
+                    path: String::new(),
+                },
+                material: Material::default(),
+                visible: true,
+            });
+        }
+        app.show_grid = true;
+        app.refresh_scene();
+        let old_camera = app.camera.clone();
+        let (version, grid, storage, triangles) = {
+            let scene = app.scene.lock().unwrap();
+            (
+                scene.version,
+                scene.grid_version,
+                scene.meshes[0].positions.as_ptr(),
+                scene
+                    .meshes
+                    .iter()
+                    .map(|mesh| mesh.indices.len() / 3)
+                    .sum::<usize>(),
+            )
+        };
+        let navigate = |app: &mut S33DApp, rebuild| {
+            let start = std::time::Instant::now();
+            for _ in 0..24 {
+                app.camera.orbit(2., -0.5, 0.008);
+                app.camera.pan(0.5, 0.5);
+                app.camera.zoom(0.03);
+                if rebuild {
+                    app.bump_scene();
+                } else {
+                    app.view_changed();
+                }
+                app.refresh_scene();
+            }
+            start.elapsed()
+        };
+        let fast = navigate(&mut app, false);
+        {
+            let scene = app.scene.lock().unwrap();
+            assert_eq!(scene.version, version);
+            assert_ne!(scene.grid_version, grid);
+            assert_eq!(scene.meshes[0].positions.as_ptr(), storage);
+            assert_eq!(scene.camera.as_ref(), Some(&app.camera));
+            assert_ne!(app.camera, old_camera);
+        }
+        if project.is_some() {
+            let rebuild = navigate(&mut app, true);
+            eprintln!("Navigation CPU scene update: {triangles} triangles, 24 steps, camera/grid only {fast:?}; forced full scene rebuild {rebuild:?}");
+        }
+    }
+
+    #[test]
+    fn s33d_project_open_fits_clipped_camera_and_preserves_the_valid_saved_view() {
+        let mut app = S33DApp::from_ui_state(UiStateFile::default(), false);
+        let plane = PlaneDef::from_normal([0.0, 1.0, 0.0]);
+        let rectangle = s33d_kernel::Region2D::new(vec![
+            [-15000.0, -3300.0],
+            [15000.0, -3300.0],
+            [15000.0, 3300.0],
+            [-15000.0, 3300.0],
+        ]);
+        let shape = app
+            .kernel
+            .extrude_region(&rectangle, &plane, 6600.0)
+            .unwrap();
+        let id = app.doc.alloc_id();
+        app.doc.add_body(Body {
+            id,
+            name: "Large assembly".into(),
+            kind: BodyKind::Solid,
+            feature: Feature::Imported {
+                path: String::new(),
+            },
+            shape: Some(shape),
+            material: Material::default(),
+            visible: true,
+        });
+        app.camera.eye = glam::Vec3::new(318.0919, 260.83536, 318.0919);
+        app.camera.near = 595.0;
+        app.camera.fov_y_deg = 14.166;
+        let broken = app.project_to_s33d().unwrap();
+        app.viewport_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+        app.load_s33d_project(&broken).unwrap();
+        assert!(app.camera.distance() > 30_000.0);
+        assert!(app.camera.distance() < app.camera.far);
+        let fitted = app.camera.clone();
+        let saved = app.project_to_s33d().unwrap();
+        app.load_s33d_project(&saved).unwrap();
+        assert_eq!(app.camera.eye, fitted.eye);
+        assert_eq!(app.camera.target, fitted.target);
+
+        app.begin_plane_pick();
+        assert_eq!(app.mode, Mode::PickPlane);
+        assert!(app.camera.distance() < 600.0);
+        assert!(app.finish_creation_for_tool_switch());
+        assert_eq!(app.camera.eye, fitted.eye);
+
+        app.begin_plane_pick();
+        app.start_sketch_on(DatumPlane::Top);
+        app.cancel_sketch();
+        assert_eq!(app.camera.eye, fitted.eye);
+        assert_eq!(app.camera.near, fitted.near);
+    }
+
+    #[test]
     fn s33d_project_roundtrip_restores_geometry_history_selection_and_undo() {
         let mut kernel = TruckKernel::new();
         let plane = PlaneDef::from_normal([0.0, 0.0, 1.0]);
@@ -17986,11 +18759,13 @@ mod gizmo_tests {
             true,
             true,
             2.5,
+            &Default::default(),
+            &Default::default(),
         )
         .unwrap();
 
-        let (mut restored, restored_kernel, history, selected, _, grid, snap, step) =
-            decode_s33d_project(&encoded).unwrap();
+        let (mut restored, restored_kernel, history, selected, _, grid, snap, step, ..) =
+            decode_s33d_project_with_progress(&encoded, |_, _| Ok(())).unwrap();
         assert_eq!(restored.name(), "roundtrip");
         assert_eq!(restored.body(body_id).unwrap().name, "Saved box");
         let restored_shape = restored.body(body_id).unwrap().shape.unwrap();
@@ -18063,10 +18838,13 @@ mod gizmo_tests {
             true,
             true,
             1.0,
+            &app.drawing,
+            &app.references,
         )
         .unwrap();
         assert!(payload.contains("occt_brep"));
-        let (mut doc, kernel, ..) = decode_s33d_project(&payload).unwrap();
+        let (mut doc, kernel, ..) =
+            decode_s33d_project_with_progress(&payload, |_, _| Ok(())).unwrap();
         assert!(kernel
             .exact_shape(doc.body(result_id).unwrap().shape.unwrap())
             .is_some());
@@ -18082,12 +18860,13 @@ mod gizmo_tests {
         for shape in legacy["shapes"].as_array_mut().unwrap() {
             shape.as_object_mut().unwrap().remove("occt_brep");
         }
-        let (_, legacy_kernel, ..) = decode_s33d_project(&legacy.to_string()).unwrap();
+        let (_, legacy_kernel, ..) =
+            decode_s33d_project_with_progress(&legacy.to_string(), |_, _| Ok(())).unwrap();
         assert!(legacy_kernel.shape_count() > 0);
         let mut corrupt: Value = serde_json::from_str(&payload).unwrap();
         corrupt["shapes"][0]["occt_brep"] = json!("invalid B-Rep");
         assert!(
-            decode_s33d_project(&corrupt.to_string()).is_err(),
+            decode_s33d_project_with_progress(&corrupt.to_string(), |_, _| Ok(())).is_err(),
             "must not silently fall back to the cached display mesh"
         );
     }
@@ -18236,6 +19015,7 @@ mod gizmo_tests {
             &original_sketch,
             &s33d_model::compute_regions(&original_sketch.entities),
             &params,
+            false,
         )
         .unwrap();
         let extrude_id = app.doc.alloc_id();
@@ -18393,6 +19173,7 @@ mod gizmo_tests {
             &original_sketch,
             &s33d_model::compute_regions(&original_sketch.entities),
             &params,
+            false,
         )
         .unwrap();
         let extrude_id = app.doc.alloc_id();
@@ -18781,6 +19562,7 @@ mod gizmo_tests {
             &original_sketch,
             &s33d_model::compute_regions(&original_sketch.entities),
             &params,
+            false,
         )
         .unwrap();
         let extrude_id = app.doc.alloc_id();
@@ -19116,6 +19898,73 @@ mod gizmo_tests {
             let (min, max) = mesh.bounds().unwrap();
             assert!(max.x > min.x && max.y > min.y && max.z > min.z);
         }
+    }
+
+    #[test]
+    fn draw_3d_cylinder_commits_analytic_wall_and_retains_existing_faceted_geometry() {
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = S33DApp::new(&creation);
+        let mut params = Primitive3DParams::defaults(Primitive3DKind::Cylinder);
+        let frame = PlaneDef::from_normal([1.0, 2.0, -3.0]);
+        params.position = [9.0, -4.0, 6.0];
+        params.frame = Some(frame);
+        params.radius = 4.0;
+        params.height = 8.0;
+
+        app.start_insert_3d();
+        app.choose_insert_3d_primitive(Primitive3DKind::Cylinder);
+        app.insert_3d_ctx.as_mut().unwrap().stage = Draw3DPlacementStage::Precision;
+        app.update_insert_3d_params(params);
+        let preview = app.insert_3d_ctx.as_ref().unwrap().preview_shape.unwrap();
+        assert!(app.kernel.exact_shape(preview).is_none());
+        assert!(app.apply_insert_3d_params());
+        assert!(app.done_insert_3d());
+        let id = app.selected[0];
+        let shape = app.doc.body(id).unwrap().shape.unwrap();
+        let exact = app.kernel.exact_shape(shape).unwrap();
+        assert_eq!(exact.solid_count, 1);
+        let walls = exact.cylinders().unwrap();
+        assert_eq!(walls.len(), 1);
+        assert!((walls[0][7] - params.radius).abs() < 1e-6);
+        assert!((walls[0][8] - params.height).abs() < 1e-6);
+        let axis = glam::DVec3::new(walls[0][4], walls[0][5], walls[0][6]);
+        assert!((axis.dot(frame.normal()).abs() - 1.0).abs() < 1e-6);
+
+        let revolved = app
+            .kernel
+            .revolve_region(
+                &Region2D::new(vec![[0., 0.], [4., 0.], [4., 8.], [0., 8.]]),
+                &PlaneDef {
+                    origin: params.position,
+                    x_axis: frame.y_axis,
+                    y_axis: frame.normal().to_array(),
+                },
+                &Axis2D {
+                    point: [0., 0.],
+                    dir: [0., 1.],
+                },
+                360.,
+            )
+            .unwrap();
+        assert!(matches!(
+            app.kernel.boolean_subtract(shape, revolved),
+            Err(s33d_kernel::KernelError::SubtractRemovedTarget)
+        ));
+
+        let old_shape = S33DApp::build_primitive_3d_shape(&mut app.kernel, &params, true).unwrap();
+        app.doc.body_mut(id).unwrap().shape = Some(old_shape);
+        let saved = app.project_to_s33d().unwrap();
+        app.load_s33d_project(&saved).unwrap();
+        let loaded = app.doc.body(id).unwrap().shape.unwrap();
+        assert!(app.kernel.exact_shape(loaded).is_none());
+        app.start_insert_3d();
+        app.edit_draw_3d_body(id);
+        params.radius += 1.0;
+        app.update_insert_3d_params(params);
+        assert!(app.apply_insert_3d_params());
+        assert!(app.done_insert_3d());
+        let edited = app.doc.body(id).unwrap().shape.unwrap();
+        assert!(app.kernel.exact_shape(edited).is_none());
     }
 
     #[test]
@@ -20171,6 +21020,137 @@ mod gizmo_tests {
     }
 
     #[test]
+    fn subtract_apply_keeps_operands_when_nothing_or_everything_would_be_removed() {
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        for (position, expected) in [
+            ([40, 0, 0], "did not remove any material"),
+            ([0, -5, 0], "would remove the entire target"),
+        ] {
+            let mut app = S33DApp::new(&creation);
+            let target = agent_call(
+                &mut app,
+                "primitive.create",
+                json!({"kind":"box", "position":[0,0,0], "width":10,"depth":10,"height":10}),
+            )["id"]
+                .as_u64()
+                .unwrap();
+            let tool = agent_call(
+                &mut app,
+                "primitive.create",
+                json!({"kind":"box", "position":position, "width":20,"depth":20,"height":20}),
+            )["id"]
+                .as_u64()
+                .unwrap();
+            app.selected = vec![target, tool];
+            app.start_boolean(BoolOp::Subtract);
+            app.apply_boolean_pair();
+            assert_eq!(app.doc.bodies.len(), 2);
+            assert!(app.body(target).unwrap().visible && app.body(tool).unwrap().visible);
+            assert_eq!(app.mode, Mode::Boolean);
+            assert!(app
+                .toasts
+                .last()
+                .is_some_and(|toast| toast.0.contains(expected)));
+        }
+    }
+
+    #[test]
+    fn subtract_mesh_copy_is_explicit_and_keeps_originals_after_reopen() {
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = S33DApp::new(&creation);
+        let target = agent_call(
+            &mut app,
+            "primitive.create",
+            json!({"kind":"cylinder", "position":[0,0,0], "radius":8,"height":10}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let tool = agent_call(
+            &mut app,
+            "primitive.create",
+            json!({"kind":"box", "position":[0,-2,0], "width":2,"depth":2,"height":14}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        let exact_target = app.doc.body(target).unwrap().shape.unwrap();
+        assert!(app.kernel.exact_shape(exact_target).is_some());
+        app.selected = vec![target, tool];
+        app.start_boolean(BoolOp::Subtract);
+        assert!(app.can_apply_subtraction_mesh_copy());
+        assert_eq!(app.doc.bodies.len(), 2);
+        app.apply_subtraction_mesh_copy();
+        assert_eq!(app.doc.bodies.len(), 3, "{:?}", app.toasts);
+        let result = app.selected[0];
+        assert!(app.doc.body(target).unwrap().visible && app.doc.body(tool).unwrap().visible);
+        let saved = app.project_to_s33d().unwrap();
+        app.load_s33d_project(&saved).unwrap();
+        let body = app.doc.body(result).unwrap();
+        assert!(matches!(
+            &body.feature,
+            Feature::Derived {
+                operation: None,
+                ..
+            }
+        ));
+        assert!(app.kernel.exact_shape(body.shape.unwrap()).is_none());
+        assert!(app.doc.body(target).unwrap().visible && app.doc.body(tool).unwrap().visible);
+    }
+
+    #[test]
+    fn subtraction_archive_repairs_untagged_exact_geometry_before_moving_or_picking() {
+        use std::io::Read;
+
+        let mut brep = String::new();
+        flate2::read::GzDecoder::new(
+            &include_bytes!("../../kernel/tests/fixtures/subtract-legacy-tangent.brep.gz")[..],
+        )
+        .read_to_string(&mut brep)
+        .unwrap();
+        assert!(!brep.contains("S33D_SUBTRACT_MESH_V1"));
+        let creation = eframe::CreationContext::_new_kittest(egui::Context::default());
+        let mut app = S33DApp::new(&creation);
+        let id = agent_call(
+            &mut app,
+            "primitive.create",
+            json!({"kind":"box", "position":[0,0,0], "width":10,"depth":10,"height":10}),
+        )["id"]
+            .as_u64()
+            .unwrap();
+        app.doc.body_mut(id).unwrap().feature = Feature::Derived {
+            source: "Subtract of 2 and 3".into(),
+            operation: None,
+        };
+        let mut archived: Value = serde_json::from_str(&app.project_to_s33d().unwrap()).unwrap();
+        archived["shapes"][0]["occt_brep"] = json!(brep);
+
+        app.load_s33d_project(&archived.to_string()).unwrap();
+        let shape = app.doc.body(id).unwrap().shape.unwrap();
+        let exact = app.kernel.exact_shape(shape).unwrap();
+        assert!(exact.mesh_error.is_none(), "{:?}", exact.mesh_error);
+        assert!(exact.brep.contains("S33D_SUBTRACT_MESH_V1"));
+        let volume = exact.solid_volume;
+        assert!((app.shape_measurements(shape).unwrap().3 - volume).abs() < 1e-10);
+
+        let moved = agent_call(
+            &mut app,
+            "body.transform",
+            json!({"body_ids":[id], "translation":[0.0,2.0,0.0]}),
+        );
+        assert_eq!(moved["transformed_body_ids"], json!([id]));
+        let saved = app.project_to_s33d().unwrap();
+        app.load_s33d_project(&saved).unwrap();
+        let moved_shape = app.doc.body(id).unwrap().shape.unwrap();
+        let exact = app.kernel.exact_shape(moved_shape).unwrap();
+        assert!((exact.solid_volume - volume).abs() < 1e-5);
+        let bounds = exact.mesh.bounds().unwrap();
+        assert!((bounds.0.y - 2.0).abs() < 1e-5);
+        let (triangle, _) = ray_mesh_tri([8.0, -2.0, 0.0], [0.0, 1.0, 0.0], &exact.mesh)
+            .expect("bottom annulus should remain selectable");
+        assert!(exact.planar_faces[exact.triangle_faces[triangle] as usize]);
+        assert!(ray_mesh_intersect([0.0, 30.0, 0.0], [0.0, -1.0, 0.0], &exact.mesh).is_none());
+    }
+
+    #[test]
     fn boolean_pair_waits_for_each_operand_then_requires_explicit_apply() {
         assert_eq!(
             next_boolean_operand_slot(None, None),
@@ -20484,7 +21464,7 @@ mod gizmo_tests {
         assert!(app.redo());
         assert_eq!(app.body(id).unwrap().shape, Some(result));
         let payload = app.project_to_s33d().unwrap();
-        let (doc, kernel, ..) = decode_s33d_project(&payload).unwrap();
+        let (doc, kernel, ..) = decode_s33d_project_with_progress(&payload, |_, _| Ok(())).unwrap();
         assert_eq!(
             kernel
                 .exact_shape(doc.body(id).unwrap().shape.unwrap())
@@ -20719,6 +21699,7 @@ fn build_extrude_shape(
     sketch: &SketchFeature,
     regions: &[Region2D],
     params: &ExtrudeParams,
+    preserve_curves: bool,
 ) -> Result<ShapeId, String> {
     if regions.is_empty() {
         return Err("the source sketch has no selected closed region".to_string());
@@ -20729,40 +21710,148 @@ fn build_extrude_shape(
         s33d_model::triangulate_region(&region.outer, &region.holes)
             .map_err(|error| format!("Extrude region {index}: {error}"))?;
     }
-    let depth = params.depth;
+    let mut plane = sketch.plane;
+    if params.symmetric {
+        plane.origin = (plane.origin() - plane.normal() * params.depth / 2.0).to_array();
+    }
+    let shapes = extrude_sketch_regions(
+        kernel,
+        sketch,
+        regions,
+        &plane,
+        params.depth,
+        preserve_curves && params.bevel == 0.0,
+    )
+    .map_err(|error| error.to_string())?;
+    merge_shapes_checked(kernel, shapes)
+}
+
+fn extrude_sketch_regions(
+    kernel: &mut TruckKernel,
+    sketch: &SketchFeature,
+    regions: &[Region2D],
+    plane: &PlaneDef,
+    depth: f64,
+    preserve_curves: bool,
+) -> s33d_kernel::Result<Vec<ShapeId>> {
+    if preserve_curves && sketch.on_body.is_none() {
+        if let [region] = regions {
+            if let Some((center, inner, outer)) = complete_round_profile(&sketch.entities, region) {
+                // Tiny profiles can satisfy sketch tolerances while falling
+                // below the native solid tolerance. Retain their existing extrusion.
+                if let Ok(shape) = extrude_round_profile(kernel, plane, center, inner, outer, depth)
+                {
+                    return Ok(vec![shape]);
+                }
+            }
+        }
+    }
+
     let mut shapes = Vec::with_capacity(regions.len());
     for region in regions {
-        match kernel.extrude_region(region, &sketch.plane, depth) {
+        match kernel.extrude_region(region, plane, depth) {
             Ok(shape) => shapes.push(shape),
             Err(error) => {
                 for shape in shapes {
                     kernel.delete(shape);
                 }
-                return Err(error.to_string());
+                return Err(error);
             }
         }
     }
-    let shape = merge_shapes_checked(kernel, shapes)?;
-    if !params.symmetric {
-        return Ok(shape);
-    }
+    Ok(shapes)
+}
 
-    let normal = sketch.plane.normal();
-    let shift = glam::Mat4::from_translation(glam::Vec3::new(
-        normal.x as f32 * (-params.depth / 2.0) as f32,
-        normal.y as f32 * (-params.depth / 2.0) as f32,
-        normal.z as f32 * (-params.depth / 2.0) as f32,
-    ));
-    match kernel.transform(shape, &shift) {
-        Ok(transformed) => {
-            kernel.delete(shape);
-            Ok(transformed)
+/// Accept complete source circles only. A sampled path that happens to be
+/// circular, or a circle split by another sketch curve, remains polygonal.
+fn complete_round_profile(
+    entities: &[SketchEntity],
+    region: &Region2D,
+) -> Option<([f64; 2], f64, f64)> {
+    match (entities, region.holes.as_slice()) {
+        ([circle], []) => {
+            let (center, radius) = complete_circle_ring(circle, &region.outer)?;
+            Some((center, 0.0, radius))
         }
-        Err(error) => {
-            kernel.delete(shape);
-            Err(error.to_string())
+        (
+            [first @ SketchEntity::Circle {
+                r: first_radius, ..
+            }, second @ SketchEntity::Circle {
+                r: second_radius, ..
+            }],
+            [hole],
+        ) => {
+            let (outer, inner) = if first_radius > second_radius {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            let (center, outer_radius) = complete_circle_ring(outer, &region.outer)?;
+            let (hole_center, inner_radius) = complete_circle_ring(inner, hole)?;
+            (center == hole_center && inner_radius < outer_radius).then_some((
+                center,
+                inner_radius,
+                outer_radius,
+            ))
         }
+        _ => None,
     }
+}
+
+fn complete_circle_ring(circle: &SketchEntity, ring: &[[f64; 2]]) -> Option<([f64; 2], f64)> {
+    let SketchEntity::Circle { c, r } = circle else {
+        return None;
+    };
+    if !r.is_finite() || *r <= 0.0 || c.iter().any(|coordinate| !coordinate.is_finite()) {
+        return None;
+    }
+    let (sampled, _) = circle.to_chain();
+    if ring.len() != sampled.len() {
+        return None;
+    }
+    let coordinate_scale = c[0].abs().max(c[1].abs()).max(*r);
+    let tolerance = (coordinate_scale * f64::EPSILON * 8.0).max(r * 1.0e-10);
+    let same_point = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= tolerance;
+    let start = sampled
+        .iter()
+        .position(|&point| same_point(point, ring[0]))?;
+    // Polygonization may rotate either loop and traverses holes backwards.
+    let count = sampled.len();
+    [1, count - 1]
+        .into_iter()
+        .any(|step| {
+            ring.iter()
+                .enumerate()
+                .all(|(index, &point)| same_point(point, sampled[(start + step * index) % count]))
+        })
+        .then_some((*c, *r))
+}
+
+fn extrude_round_profile(
+    kernel: &mut TruckKernel,
+    plane: &PlaneDef,
+    center: [f64; 2],
+    inner_radius: f64,
+    outer_radius: f64,
+    depth: f64,
+) -> s33d_kernel::Result<ShapeId> {
+    let meridian_plane = PlaneDef {
+        origin: plane.to_world(center[0], center[1]),
+        x_axis: plane.x_axis,
+        y_axis: plane.normal().to_array(),
+    };
+    let (start, end) = (depth.min(0.0), depth.max(0.0));
+    let meridian = Region2D::new(vec![
+        [inner_radius, start],
+        [outer_radius, start],
+        [outer_radius, end],
+        [inner_radius, end],
+    ]);
+    let axis = Axis2D {
+        point: [0.0, 0.0],
+        dir: [0.0, 1.0],
+    };
+    kernel.revolve_region(&meridian, &meridian_plane, &axis, 360.0)
 }
 
 /// Merge temporary shapes without silently dropping a failed region. All
@@ -21522,11 +22611,10 @@ fn v3(d: glam::DVec3) -> glam::Vec3 {
     glam::Vec3::new(d.x as f32, d.y as f32, d.z as f32)
 }
 
-impl eframe::App for S33DApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+impl S33DApp {
+    pub(crate) fn update_frame(&mut self, ctx: &egui::Context) {
         self.background_modeling = true;
         self.poll_model_job();
-        self.poll_export_job();
         self.poll_step_import();
         self.poll_exact_face_commit();
         self.poll_offset_preview();
@@ -21539,7 +22627,20 @@ impl eframe::App for S33DApp {
             self.collapse_tool_menus();
         }
         self.project_lifetime_ui(ctx);
+        // Poll exports after UI modals and window-close handling so Cancel/Escape
+        // or exit on this frame discards an already-staged export before publish.
+        if self.project_session.exit_approved {
+            self.cancel_export_job();
+        } else {
+            self.poll_export_job();
+        }
         ctx.request_repaint();
+    }
+}
+
+impl eframe::App for S33DApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.update_frame(ctx);
     }
 
     fn on_exit(&mut self) {

@@ -41,19 +41,26 @@ fn launch_task_background_project_open_commits_drawing_and_checkpoint_atomically
     assert_eq!(dest.doc.bodies.len(), 2);
     assert!(dest.sketch.is_none());
     assert_eq!(dest.project_session.path.as_ref(), Some(&path));
+    let recent = crate::recent_projects::normalize([path.clone()]);
+    assert_eq!(dest.settings.recent_projects, recent);
     assert!(!dest.project_has_changes());
     dest.drawing.title = "Keep on cancel".into();
     let loaded = dest.doc.bodies.clone();
-    dest.open_project_responsive(&path).unwrap();
+    let cancelled = path.with_extension("cancel.s33d");
+    std::fs::copy(&path, &cancelled).unwrap();
+    dest.open_project_responsive(&cancelled).unwrap();
     dest.cancel_model_job();
     dest.poll_model_job();
     assert_eq!(dest.drawing.title, "Keep on cancel");
     assert_eq!(dest.doc.bodies, loaded);
-    std::fs::write(&path, "invalid project").unwrap();
-    dest.open_project_responsive(&path).unwrap();
+    assert_eq!(dest.settings.recent_projects, recent);
+    std::fs::write(&cancelled, "invalid project").unwrap();
+    dest.open_project_responsive(&cancelled).unwrap();
     finish(&mut dest);
     assert_eq!(dest.drawing.title, "Keep on cancel");
     assert_eq!(dest.doc.bodies, loaded);
+    assert_eq!(dest.settings.recent_projects, recent);
+    std::fs::remove_file(cancelled).unwrap();
     std::fs::remove_file(path).unwrap();
 }
 
