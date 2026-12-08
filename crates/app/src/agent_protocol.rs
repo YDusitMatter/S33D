@@ -1094,7 +1094,7 @@ pub fn protocol_description() -> Value {
             {"name":"feature.extrude", "description":"Extrude a Sketch or planar equation Curve. Use the current body's sketch.regions indices; sketch_id accepts either body kind.", "params":{"sketch_id":1, "region_indices":[0], "depth":20, "symmetric":false, "name":"optional"}},
             {"name":"feature.revolve", "params":{"sketch_id":1, "region_index":0, "axis_point":[0,0], "axis_direction":[0,1], "angle_deg":360, "name":"optional"}},
             {"name":"body.transform", "params":{"body_ids":[1], "translation":[0,0,0], "rotation_deg":[0,0,0], "scale":[1,1,1], "pivot":[0,0,0]}},
-            {"name":"boolean.apply", "params":{"operation":"union|subtract|intersect", "body_ids":[1,2], "keep_originals":false, "name":"optional"}},
+            {"name":"boolean.apply", "params":{"operation":"union|subtract|intersect", "body_ids":[1,2], "keep_originals":false, "name":"optional"}, "notes":"For subtract, body_ids are ordered as target and tool. A successful cut with a B-Rep operand retains B-Rep. A failed cut, zero material removal or full target removal preserves both originals. Creating an approximate mesh copy is a separate desktop action."},
             {"name":"body.rename", "params":{"body_id":1, "name":"Bracket"}},
             {"name":"body.set_visibility", "params":{"body_id":1, "visible":true}},
             {"name":"body.delete", "params":{"body_ids":[1]}},

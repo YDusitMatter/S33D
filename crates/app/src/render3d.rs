@@ -13,6 +13,9 @@ use std::sync::{Arc, Mutex};
 mod offscreen;
 pub use offscreen::render_png;
 
+const RENDER_DEPTH_CLEAR: f32 = 0.0;
+const RENDER_DEPTH_COMPARE: wgpu::CompareFunction = wgpu::CompareFunction::GreaterEqual;
+
 /// Ã¤Â¸â‚¬Ã¤Â¸ÂªÃ¥ÂÂ¯Ã¦Â¸Â²Ã¦Å¸â€œÃ§Â½â€˜Ã¦Â Â¼Ã¤Â½â€œÃ¯Â¼Ë†CPU Ã¤Â¾Â§Ã¯Â¼Å’world Ã¥ÂÂÃ¦Â â€¡Ã¯Â¼Å’Ã¦Â³â€¢Ã§ÂºÂ¿Ã¥Â·Â²Ã§Â®â€”Ã¥Â¥Â½Ã¯Â¼â€°Ã£â‚¬â€š
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SceneMesh {
@@ -86,6 +89,23 @@ impl RenderFrame {
         (DVec3::from_array(point) - self.origin)
             .as_vec3()
             .to_array()
+    }
+
+    fn follow_camera(self, camera: &Camera) -> Self {
+        let half_height = if camera.ortho {
+            camera.ortho_half
+        } else {
+            camera.distance() * (camera.fov_y_deg.to_radians() * 0.5).tan()
+        };
+        // Keep the existing GPU origin across ordinary pans and zooms.
+        // Rebase when leaving the neighborhood, including zooming far in
+        // after a pan, so small sketch detail retains local precision.
+        let radius = f64::from(half_height.max(0.001));
+        if self.origin.distance(camera.target.as_dvec3()) <= radius {
+            self
+        } else {
+            Self::for_camera(camera)
+        }
     }
 
     fn world32(self, point: [f32; 3]) -> [f32; 3] {
@@ -181,6 +201,7 @@ pub struct SceneData {
     pub plane_borders: Vec<SceneLines>,
     /// Ã¥ÂËœÃ¥Å’â€“Ã¦â€”Â¶Ã©â€¡ÂÃ¥Â»Âº GPU Ã§Â¼â€œÃ¥â€ Â²Ã£â‚¬â€š
     pub version: u64,
+    pub grid_version: u64,
     pub show_grid: bool,
     pub camera: Option<Camera>,
 }
@@ -194,6 +215,19 @@ struct Uniforms {
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
+
+@vertex
+fn depth_reset_vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    let corners = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(3.0, -1.0), vec2<f32>(-1.0, 3.0)
+    );
+    return vec4<f32>(corners[index], 0.0, 1.0);
+}
+
+@fragment
+fn depth_reset_fs() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0);
+}
 
 struct MeshVSIn {
     @location(0) pos: vec3<f32>,
@@ -295,10 +329,10 @@ struct RegionFSOut {
 // centerline. Use the sketch plane's shared pixel depth gradient, rather than
 // derivatives of the line (which omit the cross-line gradient). Both fills and
 // outlines receive the same subpixel tolerance and four depth ULPs. They retain
-// LessEqual, do not write depth, and do not move in world space.
+// GreaterEqual, do not write depth, and do not move in world space.
 fn region_depth(depth: f32) -> f32 {
-    let ulp_depth = bitcast<f32>(max(bitcast<u32>(depth), 4u) - 4u);
-    return max(0.0, min(ulp_depth, depth - u.region_bias.x));
+    let ulp_depth = bitcast<f32>(bitcast<u32>(max(depth, 0.0)) + 4u);
+    return min(1.0, max(ulp_depth, depth + u.region_bias.x));
 }
 
 @fragment
@@ -387,6 +421,7 @@ pub struct GpuRenderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
     target_format: wgpu::TextureFormat,
+    depth_reset_pipeline: wgpu::RenderPipeline,
     mesh_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     highlight_pipeline: wgpu::RenderPipeline,
@@ -396,11 +431,13 @@ pub struct GpuRenderer {
     uniform_buf: wgpu::Buffer,
     uniform_bind: wgpu::BindGroup,
     meshes: Vec<GpuMesh>,
+    grid_lines: Vec<GpuLines>,
     lines: Vec<GpuLines>,
     planes: Vec<GpuPlane>,
     region_planes: Vec<GpuPlane>,
     region_lines: Vec<GpuLines>,
     background_line_count: usize,
+    grid_version: u64,
     scene_version: u64,
     frame: RenderFrame,
 }
@@ -456,8 +493,12 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
         let rect = self.viewport_rect;
         let aspect = (rect.width() / rect.height().max(1.0)).max(1e-4);
         let camera = scene.camera.as_ref().cloned().unwrap_or_default();
-        let frame = RenderFrame::for_camera(&camera);
-        let vp = camera.proj_matrix(aspect) * camera.view_matrix_relative_to(frame.origin);
+        let frame = if renderer.scene_version == u64::MAX {
+            RenderFrame::for_camera(&camera)
+        } else {
+            renderer.frame.follow_camera(&camera)
+        };
+        let vp = camera.render_proj_matrix(aspect) * camera.view_matrix_relative_to(frame.origin);
         renderer.update_uniform(
             queue,
             &vp,
@@ -481,6 +522,8 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
             renderer.frame = frame;
             renderer.rebuild(device, &scene);
             renderer.scene_version = scene.version;
+        } else if scene.grid_version != renderer.grid_version {
+            renderer.rebuild_grid(device, &scene);
         }
         Vec::new()
     }
@@ -493,7 +536,7 @@ impl egui_wgpu::CallbackTrait for ViewportCallback {
     ) {
         let mut guard = self.renderer.lock().unwrap();
         if let Some(renderer) = guard.as_mut() {
-            renderer.draw(render_pass);
+            renderer.draw_viewport(render_pass);
         }
     }
 }
@@ -590,7 +633,7 @@ impl GpuRenderer {
                 // Solid bodies must populate the depth buffer so background grid lines
                 // and ordinary scene lines cannot show through the model.
                 depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::LessEqual,
+                depth_compare: RENDER_DEPTH_COMPARE,
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -641,7 +684,7 @@ impl GpuRenderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: false,
-                depth_compare: wgpu::CompareFunction::LessEqual,
+                depth_compare: RENDER_DEPTH_COMPARE,
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -691,7 +734,7 @@ impl GpuRenderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::LessEqual,
+                depth_compare: RENDER_DEPTH_COMPARE,
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
@@ -812,7 +855,7 @@ impl GpuRenderer {
                 depth_stencil: Some(wgpu::DepthStencilState {
                     format: wgpu::TextureFormat::Depth32Float,
                     depth_write_enabled: false,
-                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    depth_compare: RENDER_DEPTH_COMPARE,
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -837,11 +880,43 @@ impl GpuRenderer {
         };
         let region_plane_pipeline = region_pipeline(false);
         let region_line_pipeline = region_pipeline(true);
+        let depth_reset_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("S33D viewport depth reset"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("depth_reset_vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: Default::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("depth_reset_fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::empty(),
+                })],
+            }),
+            multiview: None,
+            cache: None,
+        });
 
         Self {
             device: device.clone(),
             queue: queue.clone(),
             target_format,
+            depth_reset_pipeline,
             mesh_pipeline,
             line_pipeline,
             highlight_pipeline,
@@ -851,11 +926,13 @@ impl GpuRenderer {
             uniform_buf,
             uniform_bind,
             meshes: Vec::new(),
+            grid_lines: Vec::new(),
             lines: Vec::new(),
             planes: Vec::new(),
             region_planes: Vec::new(),
             region_lines: Vec::new(),
             background_line_count: 0,
+            grid_version: u64::MAX,
             scene_version: u64::MAX,
             frame: RenderFrame::default(),
         }
@@ -875,7 +952,37 @@ impl GpuRenderer {
         );
     }
 
+    fn rebuild_grid(&mut self, device: &wgpu::Device, scene: &SceneData) {
+        self.grid_lines.clear();
+        if scene.show_grid {
+            let layers = [&scene.grid_minor_lines, &scene.grid_major_lines]
+                .into_iter()
+                .chain(&scene.grid_axis_lines);
+            for layer in layers.filter(|layer| !layer.positions.is_empty()) {
+                let vertices: Vec<_> = layer
+                    .positions
+                    .iter()
+                    .map(|position| LineVertex {
+                        pos: self.frame.world32(*position),
+                        color: layer.color,
+                    })
+                    .collect();
+                self.grid_lines.push(GpuLines {
+                    vbuf: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("viewport grid"),
+                        contents: bytemuck::cast_slice(&vertices),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    }),
+                    vertex_count: vertices.len() as u32,
+                    highlight: false,
+                });
+            }
+        }
+        self.grid_version = scene.grid_version;
+    }
+
     fn rebuild(&mut self, device: &wgpu::Device, scene: &SceneData) {
+        self.rebuild_grid(device, scene);
         let _ = &self.queue;
         // meshes
         let mut previous = std::mem::take(&mut self.meshes).into_iter();
@@ -953,27 +1060,6 @@ impl GpuRenderer {
         for border in &scene.plane_borders {
             if !border.positions.is_empty() {
                 line_sets.push((border.positions.clone(), border.color, false));
-            }
-        }
-        if scene.show_grid {
-            if !scene.grid_minor_lines.positions.is_empty() {
-                line_sets.push((
-                    scene.grid_minor_lines.positions.clone(),
-                    scene.grid_minor_lines.color,
-                    false,
-                ));
-            }
-            if !scene.grid_major_lines.positions.is_empty() {
-                line_sets.push((
-                    scene.grid_major_lines.positions.clone(),
-                    scene.grid_major_lines.color,
-                    false,
-                ));
-            }
-            for axis in &scene.grid_axis_lines {
-                if !axis.positions.is_empty() {
-                    line_sets.push((axis.positions.clone(), axis.color, false));
-                }
             }
         }
         self.background_line_count = line_sets.len();
@@ -1171,6 +1257,14 @@ impl GpuRenderer {
         }
     }
 
+    fn draw_viewport(&self, render_pass: &mut wgpu::RenderPass<'_>) {
+        // Eframe clears the shared depth attachment to 1. Egui has already set
+        // this callback's viewport and scissor, so reset only that depth area.
+        render_pass.set_pipeline(&self.depth_reset_pipeline);
+        render_pass.draw(0..3, 0..1);
+        self.draw(render_pass);
+    }
+
     fn draw(&self, render_pass: &mut wgpu::RenderPass<'_>) {
         for m in &self.meshes {
             render_pass.set_pipeline(&self.mesh_pipeline);
@@ -1188,7 +1282,12 @@ impl GpuRenderer {
         }
         // Draw the grid before Draw3D previews so alpha actually softens it.
         // Existing solid-body depth testing is unchanged.
-        for l in self.lines.iter().take(self.background_line_count) {
+        for l in self
+            .lines
+            .iter()
+            .take(self.background_line_count)
+            .chain(&self.grid_lines)
+        {
             render_pass.set_pipeline(&self.line_pipeline);
             render_pass.set_bind_group(0, &self.uniform_bind, &[]);
             render_pass.set_vertex_buffer(0, l.vbuf.slice(..));

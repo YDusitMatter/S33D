@@ -3254,7 +3254,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "s33d-app"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.21.7",
  "bytemuck",
@@ -3278,7 +3278,7 @@ dependencies = [
 
 [[package]]
 name = "s33d-kernel"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "cc",
  "crc32fast",
@@ -3301,7 +3301,7 @@ dependencies = [
 
 [[package]]
 name = "s33d-model"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "earcut",
  "glam",

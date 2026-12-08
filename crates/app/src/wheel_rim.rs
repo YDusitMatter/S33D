@@ -1,8 +1,8 @@
 //! Parametric wheel-rim geometry for the built-in Wheel Rim Generator.
 //!
 //! A closed annular barrel and hub are joined by style-specific tapered spoke
-//! prisms. The center bore is intrinsic to the hub; bolt holes are applied as
-//! one multi-component cutter so the final result remains a single solid.
+//! prisms. The center bore is intrinsic to the hub, and cylindrical cutters
+//! form the bolt holes through the assembled wheel.
 
 use s33d_kernel::{DatumPlane, GeometryKernel, MeshData, Region2D, ShapeId, TruckKernel};
 use s33d_model::{WheelRimParams, WheelRimStyle};
@@ -268,10 +268,11 @@ fn spoke_prism_mesh(
     for &(radius, angle, half_width, side) in &profile {
         positions.push(corner(radius, angle, half_width, side, y1));
     }
-    let mut indices = vec![0, 2, 1, 0, 3, 2, 4, 5, 6, 4, 6, 7];
+    // A counterclockwise profile in XZ faces -Y, the outward lower cap.
+    let mut indices = vec![0, 1, 2, 0, 2, 3, 4, 6, 5, 4, 7, 6];
     for index in 0..4u32 {
         let next = (index + 1) % 4;
-        indices.extend_from_slice(&[index, next, 4 + next, index, 4 + next, 4 + index]);
+        indices.extend_from_slice(&[index, 4 + next, next, index, 4 + index, 4 + next]);
     }
     MeshData::new(positions, indices)
 }
@@ -310,11 +311,11 @@ fn cylinder_y_mesh(radius: f64, y0: f64, y1: f64, center: [f64; 2], segments: us
             next_top,
             next_bottom,
             bottom_center,
-            next_bottom,
             bottom,
+            next_bottom,
             top_center,
-            top,
             next_top,
+            top,
         ]);
     }
     MeshData::new(positions, indices)
@@ -328,17 +329,46 @@ mod tests {
     fn assert_watertight(mesh: &MeshData) {
         let mut mesh = mesh.clone();
         mesh.weld(1e-5);
-        let mut edges: HashMap<(u32, u32), usize> = HashMap::new();
+        let mut edges: HashMap<(u32, u32), (usize, usize)> = HashMap::new();
+        let origin = glam::DVec3::from_array(mesh.positions[0].map(f64::from));
+        let point = |index: u32| {
+            glam::DVec3::from_array(mesh.positions[index as usize].map(f64::from)) - origin
+        };
+        let mut signed_volume_six = 0.0;
         for triangle in mesh.indices.chunks_exact(3) {
-            for (a, b) in [
-                (triangle[0], triangle[1]),
-                (triangle[1], triangle[2]),
-                (triangle[2], triangle[0]),
-            ] {
-                *edges.entry((a.min(b), a.max(b))).or_default() += 1;
+            let (a, b, c) = (triangle[0], triangle[1], triangle[2]);
+            signed_volume_six += point(a).dot(point(b).cross(point(c)));
+            for (start, end) in [(a, b), (b, c), (c, a)] {
+                let incidence = edges.entry((start.min(end), start.max(end))).or_default();
+                if start < end {
+                    incidence.0 += 1;
+                } else {
+                    incidence.1 += 1;
+                }
             }
         }
-        assert!(edges.values().all(|count| *count == 2));
+        assert!(edges.values().all(|&incidence| incidence == (1, 1)));
+        assert!(signed_volume_six > 0.0, "solid faces must point outward");
+    }
+
+    fn ray_hits_y(mesh: &MeshData, position: glam::DVec2) -> bool {
+        mesh.indices.chunks_exact(3).any(|triangle| {
+            let mut corners = [glam::DVec2::ZERO; 3];
+            for (corner, &index) in corners.iter_mut().zip(triangle) {
+                let [x, _, z] = mesh.positions[index as usize];
+                *corner = glam::DVec2::new(f64::from(x), f64::from(z));
+            }
+            let [a, b, c] = corners;
+            if (b - a).perp_dot(c - a).abs() <= 1e-12 {
+                return false;
+            }
+            let sides = [
+                (b - a).perp_dot(position - a),
+                (c - b).perp_dot(position - b),
+                (a - c).perp_dot(position - c),
+            ];
+            sides.iter().all(|&side| side >= 0.0) || sides.iter().all(|&side| side <= 0.0)
+        })
     }
 
     #[test]
@@ -377,8 +407,24 @@ mod tests {
             let mut kernel = TruckKernel::new();
             let shape = build_wheel_rim_shape(&mut kernel, &params)
                 .unwrap_or_else(|error| panic!("{} failed: {error}", style.name()));
+            assert_eq!(kernel.subtraction_solid_count(shape), Some(1));
             let mesh = kernel.tessellate(shape).unwrap();
             assert_watertight(&mesh);
+            assert!(
+                !ray_hits_y(&mesh, glam::DVec2::ZERO),
+                "center bore is blocked"
+            );
+            for index in 0..params.bolt_count {
+                let angle = std::f64::consts::TAU * f64::from(index) / f64::from(params.bolt_count);
+                let bolt_center =
+                    glam::DVec2::from_angle(angle) * (params.bolt_circle_diameter * 0.5);
+                assert!(
+                    !ray_hits_y(&mesh, bolt_center),
+                    "{} bolt hole {} is blocked",
+                    style.name(),
+                    index + 1
+                );
+            }
             let (min, max) = mesh.bounds().unwrap();
             assert!((max.y - min.y - params.width as f32).abs() < 0.1);
         }

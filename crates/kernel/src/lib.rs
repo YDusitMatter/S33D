@@ -42,6 +42,12 @@ pub enum KernelError {
     Geometry(String),
     #[error("boolean operation failed: {0}")]
     Boolean(String),
+    #[error("Subtract did not remove any material")]
+    SubtractNoMaterial,
+    #[error("Subtract removed the entire target")]
+    SubtractRemovedTarget,
+    #[error("Subtract tessellation: {0}")]
+    SubtractTessellation(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("unknown shape id {0}")]
@@ -134,3 +140,5 @@ pub trait GeometryKernel {
 }
 #[cfg(test)]
 mod export_qa;
+#[cfg(test)]
+mod subtract_qa;

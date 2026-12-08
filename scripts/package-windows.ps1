@@ -2,7 +2,7 @@
 [CmdletBinding()]
 param(
     [ValidatePattern('^\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?$')]
-    [string]$Version = '0.1.0-alpha.1',
+    [string]$Version = '0.1.0-alpha.2',
     [string]$ReleaseDirectory,
     [Parameter(Mandatory = $true)]
     [string]$SourceBundlePath,

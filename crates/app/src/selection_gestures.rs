@@ -122,10 +122,23 @@ impl S33DApp {
         let Some((sketch_id, region_index, region_distance)) = region_hit else {
             return true;
         };
-        if face_distance + 1e-6 < *region_distance {
+        let consumed_by_pocket = self.pocket_sources(face.body_id).contains(sketch_id);
+        let is_coplanar_host_face = self.profile_sketch(*sketch_id).is_some_and(|sketch| {
+            if sketch.on_body != Some(face.body_id) {
+                return false;
+            }
+            let normal = sketch.plane.normal().normalize_or_zero();
+            let face_normal =
+                glam::DVec3::from_array(face.normal.map(f64::from)).normalize_or_zero();
+            let center_offset = (glam::DVec3::from_array(face.center.map(f64::from))
+                - sketch.plane.origin())
+            .dot(normal)
+            .abs();
+            normal.dot(face_normal) > 1.0 - 1e-3 && center_offset <= 0.05
+        });
+        if !is_coplanar_host_face && face_distance + 1e-6 < *region_distance {
             return true;
         }
-        let consumed_by_pocket = self.pocket_sources(face.body_id).contains(sketch_id);
         let Some(sketch) = self
             .profile_sketch(*sketch_id)
             .filter(|sketch| sketch.on_body == Some(face.body_id) || consumed_by_pocket)
@@ -308,7 +321,7 @@ impl S33DApp {
                 self.commit_offset_shell();
             }
             Mode::SectionView => self.cancel_section_view(), // view only
-            Mode::PickPlane => self.mode = Mode::Idle,
+            Mode::PickPlane => self.cancel_sketch_plane_pick(),
             Mode::Idle => {
                 let before = self.doc.bodies.clone();
                 if self.chamfer_active

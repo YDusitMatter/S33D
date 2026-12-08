@@ -314,17 +314,23 @@ mod tests {
             .tessellate(app.body(movable).unwrap().shape.unwrap())
             .unwrap();
         let (lo, hi) = mesh.bounds().unwrap();
+        // The mesh approximates an analytic circle within the OCCT display
+        // deflection. Its sampled rim need not reach the radial extrema.
+        let display_deflection = 0.05;
         assert!(
-            lo.abs_diff_eq(glam::Vec3::new(-3., 7., -3.), 1e-4),
-            "{lo:?}"
+            [lo.x + 3., lo.z + 3., hi.x - 3., hi.z - 3.]
+                .into_iter()
+                .all(|delta| delta.abs() <= display_deflection),
+            "{lo:?} {hi:?}"
         );
-        assert!(hi.abs_diff_eq(glam::Vec3::new(3., 27., 3.), 1e-4), "{hi:?}");
+        assert!((lo.y - 7.).abs() < 1e-4 && (hi.y - 27.).abs() < 1e-4);
         let t = app.thread_targets(&[movable]).unwrap();
         assert_eq!(t.len(), 1);
         let t = &t[0];
         assert!(t.origin[0].abs() < 1e-4 && t.origin[2].abs() < 1e-4);
         assert!((t.origin[1] - 7.).abs() < 1e-4);
         assert!((t.radius - 3.).abs() < 1e-4);
+        assert!((t.length - 20.).abs() < 1e-4);
         assert!(app.doc.undo());
         assert_eq!(app.doc.bodies, original);
         assert!(app.doc.redo());

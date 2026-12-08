@@ -3,7 +3,7 @@ use s33d_model::{sketch::SketchText, SketchEntity};
 use ttf_parser::{Face, OutlineBuilder};
 
 pub const FONTS: [&str; 3] = ["Noto Sans SC", "Ubuntu Light", "Hack"];
-const NOTO: &[u8] = include_bytes!("../../../assets/fonts/NotoSansSC.ttf");
+pub(crate) const NOTO: &[u8] = include_bytes!("../../../assets/fonts/NotoSansSC.ttf");
 type Point = [f64; 2];
 
 /// Baseline caret positions use the very same advances as outline generation,

@@ -9,8 +9,18 @@
 #include <BRep_Builder.hxx>
 #include <BRep_Tool.hxx>
 #include <BRepCheck_Analyzer.hxx>
+#include <BRepClass_FaceClassifier.hxx>
+#include <BRepClass_FaceExplorer.hxx>
 #include <BRepAlgoAPI_Check.hxx>
 #include <BRepMesh_IncrementalMesh.hxx>
+#include <BRepMesh_Context.hxx>
+#include <BRepMesh_EdgeDiscret.hxx>
+#include <IMeshTools_Parameters.hxx>
+#include <IMeshTools_CurveTessellator.hxx>
+#include <IMeshData_Edge.hxx>
+#include <IMeshData_Face.hxx>
+#include <IMeshData_Model.hxx>
+#include <Poly_PolygonOnTriangulation.hxx>
 #include <BRepBuilderAPI_GTransform.hxx>
 #include <BRepBuilderAPI_Transform.hxx>
 #include <BRepOffsetAPI_MakeOffsetShape.hxx>
@@ -71,8 +81,10 @@
 #include <cstdlib>
 #include <cstdio>
 #include <algorithm>
+#include <array>
 #include <map>
 #include <numeric>
+#include <string_view>
 
 namespace {
 struct StageTimer {
@@ -108,8 +120,228 @@ TopoDS_Shape read_brep(const char* text) {
   require(!shape.IsNull(), "Cannot read B-Rep payload");
   return shape;
 }
-ShapeData data_for(const TopoDS_Shape& original, bool validated=false) {
-  StageTimer timer("serialize/mesh");
+
+// Keep only the decision to certify the mesh in the archive, rather than
+// storing a second copy of the triangulation beside the project's mesh.
+// BRepTools reads the B-Rep record before the trailing application metadata.
+constexpr std::string_view subtract_mesh_tag="\nS33D_SUBTRACT_MESH_V1\n";
+
+bool has_subtract_mesh_tag(const char* brep) {
+  const std::string_view input(brep ? brep : "");
+  return input.size()>=subtract_mesh_tag.size()
+    && input.substr(input.size()-subtract_mesh_tag.size())==subtract_mesh_tag;
+}
+
+class SubtractTessellationError : public std::runtime_error {
+public:
+  explicit SubtractTessellationError(const std::string& reason, int face=0)
+    : std::runtime_error("Subtract tessellation: "+reason), face_number(face) {}
+  const int face_number;
+};
+
+[[noreturn]] void reject_face(int face, const std::string& reason) {
+  throw SubtractTessellationError("face "+std::to_string(face)+": "+reason,face);
+}
+
+using MeshEdge=std::pair<uint32_t,uint32_t>;
+
+MeshEdge ordered_edge(uint32_t a,uint32_t b) {
+  return a<b ? MeshEdge(a,b) : MeshEdge(b,a);
+}
+
+struct TrimSegment {
+  gp_Pnt2d a,b;
+  double left() const { return std::min(a.X(),b.X()); }
+  double right() const { return std::max(a.X(),b.X()); }
+};
+
+double side_of_trim(const TrimSegment& line, const gp_Pnt2d& point) {
+  return (line.b.X()-line.a.X())*(point.Y()-line.a.Y())
+    -(line.b.Y()-line.a.Y())*(point.X()-line.a.X());
+}
+
+bool within_trim_segment(const TrimSegment& line, const gp_Pnt2d& point) {
+  return !point.IsEqual(line.a,0) && !point.IsEqual(line.b,0)
+    && line.left()<=point.X() && point.X()<=line.right()
+    && std::min(line.a.Y(),line.b.Y())<=point.Y() && point.Y()<=std::max(line.a.Y(),line.b.Y());
+}
+
+void validate_sampled_trim(std::vector<TrimSegment>& boundary, int face_number) {
+  std::sort(boundary.begin(),boundary.end(),[](const auto& a,const auto& b) {
+    return a.left()<b.left();
+  });
+  for(size_t i=0;i<boundary.size();++i) {
+    const auto& a=boundary[i];
+    for(size_t j=i+1;j<boundary.size() && boundary[j].left()<=a.right();++j) {
+      const auto& b=boundary[j];
+      if(std::max(a.a.Y(),a.b.Y())<std::min(b.a.Y(),b.b.Y())
+          || std::max(b.a.Y(),b.b.Y())<std::min(a.a.Y(),a.b.Y())) continue;
+      const double ac=side_of_trim(a,b.a), ad=side_of_trim(a,b.b);
+      const double ca=side_of_trim(b,a.a), cb=side_of_trim(b,a.b);
+      const auto opposite=[](double x,double y) { return (x<0 && y>0) || (x>0 && y<0); };
+      if((opposite(ac,ad) && opposite(ca,cb))
+          || (ac==0 && within_trim_segment(a,b.a)) || (ad==0 && within_trim_segment(a,b.b))
+          || (ca==0 && within_trim_segment(b,a.a)) || (cb==0 && within_trim_segment(b,a.b))
+          || (ac==0 && ad==0 && ((a.a.IsEqual(b.a,0) && a.b.IsEqual(b.b,0))
+                               || (a.a.IsEqual(b.b,0) && a.b.IsEqual(b.a,0)))))
+        reject_face(face_number,"sampled trim boundaries cross or overlap");
+    }
+  }
+}
+
+void validate_planar_trim(const TopoDS_Face& face, int face_number,
+                          const Handle(Poly_Triangulation)& mesh, const TopLoc_Location& location,
+                          bool exact_domain) {
+  if(!mesh->HasUVNodes()) reject_face(face_number,"planar mesh has no trim coordinates");
+  std::map<MeshEdge,int> edges;
+  std::vector<TrimSegment> boundary;
+  std::vector<double> chord_error(exact_domain ? mesh->NbNodes()+1 : 0);
+  bool curved_trim=false;
+  for(int t=1;t<=mesh->NbTriangles();++t) {
+    int a,b,c;
+    mesh->Triangle(t).Get(a,b,c);
+    ++edges[ordered_edge(a,b)];
+    ++edges[ordered_edge(b,c)];
+    ++edges[ordered_edge(c,a)];
+  }
+  // Each sampled trim segment must occur exactly once in the face mesh.
+  // Check every wire, including inner boundaries, before pairing faces.
+  for(TopExp_Explorer explorer(face,TopAbs_EDGE);explorer.More();explorer.Next()) {
+    const auto edge=TopoDS::Edge(explorer.Current());
+    if(BRep_Tool::Degenerated(edge) || edge.Orientation()==TopAbs_INTERNAL
+        || edge.Orientation()==TopAbs_EXTERNAL) continue;
+    const auto polygon=BRep_Tool::PolygonOnTriangulation(edge,mesh,location);
+    if(polygon.IsNull() || polygon->NbNodes()<2) reject_face(face_number,"missing sampled trim edge");
+    const bool curved=exact_domain && BRepAdaptor_Curve(edge,face).GetType()!=GeomAbs_Line;
+    curved_trim=curved_trim || curved;
+    for(int i=1;i<polygon->NbNodes();++i) {
+      const auto a=polygon->Node(i), b=polygon->Node(i+1);
+      if(a==b) continue;
+      boundary.push_back({mesh->UVNode(a),mesh->UVNode(b)});
+      if(curved) {
+        chord_error[a]=std::max(chord_error[a],polygon->Deflection());
+        chord_error[b]=std::max(chord_error[b],polygon->Deflection());
+      }
+      const auto found=edges.find(ordered_edge(a,b));
+      if(found==edges.end() || found->second!=1) reject_face(face_number,"triangle coverage disagrees with a trim boundary");
+      edges.erase(found);
+    }
+  }
+  for(const auto& edge:edges) {
+    if(edge.second!=2) reject_face(face_number,"unexpected boundary within a planar face");
+  }
+  validate_sampled_trim(boundary,face_number);
+  if(!curved_trim) return;
+  BRepClass_FaceExplorer domain(TopoDS::Face(face.Oriented(TopAbs_FORWARD)));
+  domain.SetUseBndBox(boundary.size()>10);
+  const auto face_tolerance=BRep_Tool::Tolerance(face);
+  // A straight triangle beside a curved trim may stray by that edge's
+  // recorded chord error. Test these boundary triangles against the exact
+  // face first, then allow only that local deviation at the boundary.
+  for(int t=1;t<=mesh->NbTriangles();++t) {
+    int a,b,c;
+    mesh->Triangle(t).Get(a,b,c);
+    const auto allowance=std::max({chord_error[a],chord_error[b],chord_error[c]});
+    if(allowance<=0) continue;
+    const auto p=mesh->UVNode(a),q=mesh->UVNode(b),r=mesh->UVNode(c);
+    const gp_Pnt2d centroid((p.X()+q.X()+r.X())/3.0,(p.Y()+q.Y()+r.Y())/3.0);
+    const auto state=BRepClass_FaceClassifier(domain,centroid,face_tolerance).State();
+    if(state==TopAbs_IN || state==TopAbs_ON) continue;
+    if(state!=TopAbs_OUT
+        || BRepClass_FaceClassifier(domain,centroid,face_tolerance+allowance).State()!=TopAbs_ON)
+      reject_face(face_number,"triangle centroid lies outside the exact planar trim");
+  }
+}
+
+void validate_subtract_mesh(const ShapeData& data) {
+  std::map<std::array<int64_t,3>,uint32_t> welded;
+  std::vector<uint32_t> indices;
+  indices.reserve(data.positions.size()/3);
+  std::array<double,3> lower{data.positions[0],data.positions[1],data.positions[2]},upper=lower;
+  for(size_t offset=0;offset<data.positions.size();offset+=3) {
+    for(int axis=0;axis<3;++axis) {
+      const auto value=double(data.positions[offset+axis]);
+      lower[axis]=std::min(lower[axis],value);
+      upper[axis]=std::max(upper[axis],value);
+    }
+  }
+  const auto span=std::max({upper[0]-lower[0],upper[1]-lower[1],upper[2]-lower[2]});
+  // Match the actual f32 export vertices. Use a much finer tolerance than
+  // mesh deflection, so this cannot conceal gaps in a missing trim or face.
+  const double scale=span>100.0 ? 1.e9/span : 1.e7;
+  for(size_t offset=0;offset<data.positions.size();offset+=3) {
+    const std::array<int64_t,3> key{
+      std::llround((double(data.positions[offset])-lower[0])*scale),
+      std::llround((double(data.positions[offset+1])-lower[1])*scale),
+      std::llround((double(data.positions[offset+2])-lower[2])*scale)};
+    indices.push_back(welded.emplace(key,static_cast<uint32_t>(welded.size())).first->second);
+  }
+  struct Incidence { int count=0,direction=0,face=0; };
+  std::map<MeshEdge,Incidence> edges;
+  const auto point=[&](uint32_t i) {
+    return gp_Pnt(data.positions[3*i],data.positions[3*i+1],data.positions[3*i+2]);
+  };
+  const auto origin=point(0);
+  double signed_volume=0;
+  for(size_t t=0;t<data.indices.size();t+=3) {
+    const int face=static_cast<int>(data.faces[t/3])+1;
+    const auto a=point(data.indices[t]),b=point(data.indices[t+1]),c=point(data.indices[t+2]);
+    if(gp_Vec(a,b).Crossed(gp_Vec(a,c)).SquareMagnitude()==0) reject_face(face,"degenerate triangle in export coordinates");
+    signed_volume+=gp_Vec(origin,a).Dot(gp_Vec(origin,b).Crossed(gp_Vec(origin,c)))/6.0;
+    for(int corner=0;corner<3;++corner) {
+      const auto from=indices[data.indices[t+corner]],to=indices[data.indices[t+(corner+1)%3]];
+      if(from==to) reject_face(face,"triangle edge collapses in export coordinates");
+      auto& incidence=edges[ordered_edge(from,to)];
+      ++incidence.count;
+      incidence.direction+=from<to ? 1 : -1;
+      incidence.face=face;
+    }
+  }
+  for(const auto& edge:edges) {
+    const auto& incidence=edge.second;
+    if(incidence.count!=2 || incidence.direction!=0)
+      reject_face(incidence.face,"shared edge is open, non-manifold or inconsistently oriented");
+  }
+  if(!std::isfinite(signed_volume) || signed_volume<=0)
+    throw SubtractTessellationError("mesh does not enclose a positive volume");
+}
+
+class RefinePlanarTrimEdges final : public BRepMesh_EdgeDiscret {
+public:
+  RefinePlanarTrimEdges(const TopTools_IndexedMapOfShape& edges, double deflection)
+    : edges_(edges),deflection_(deflection) {}
+
+protected:
+  Standard_Boolean performInternal(const Handle(IMeshData_Model)& model,
+    const IMeshTools_Parameters& parameters, const Message_ProgressRange& progress) override {
+    if(!BRepMesh_EdgeDiscret::performInternal(model,parameters,progress)) return false;
+    auto local=parameters;
+    local.MinSize=1e-8;
+    size_t samples=0;
+    for(int i=0;i<model->EdgesNb();++i) {
+      const auto& edge=model->GetEdge(i);
+      if(!edges_.Contains(edge->GetEdge()) || edge->GetDegenerated() || edge->IsFree()) continue;
+      const auto& pcurve=edge->GetPCurve(0);
+      edge->SetDeflection(std::min(edge->GetDeflection(),deflection_));
+      edge->SetAngularDeflection(std::min(edge->GetAngularDeflection(),0.03));
+      const auto tessellator=CreateEdgeTessellator(edge,pcurve->GetOrientation(),pcurve->GetFace(),local);
+      if(tessellator.IsNull() || tessellator->PointsNb()>4096) return false;
+      samples+=tessellator->PointsNb();
+      if(samples>50000) return false;
+      edge->Clear(false);
+      Tessellate3d(edge,tessellator,true);
+      Tessellate2d(edge,true);
+    }
+    return true;
+  }
+
+private:
+  const TopTools_IndexedMapOfShape& edges_;
+  const double deflection_;
+};
+
+ShapeData canonical_shape_data(const TopoDS_Shape& original, bool validated,
+                               TopoDS_Shape& shape, TopTools_IndexedMapOfShape& faces) {
   require(!original.IsNull(), "Operation returned an empty shape");
   if(!validated) require(BRepCheck_Analyzer(original).IsValid(), "Invalid B-Rep topology");
   ShapeData data;
@@ -118,8 +350,8 @@ ShapeData data_for(const TopoDS_Shape& original, bool validated=false) {
   data.brep = stream.str();
   // Tessellate the canonical persisted topology, so triangle->face IDs agree
   // with a later operation after deserialization, including Undo and reopen.
-  auto shape = read_brep(data.brep.c_str());
-  TopTools_IndexedMapOfShape faces, solids;
+  shape = read_brep(data.brep.c_str());
+  TopTools_IndexedMapOfShape solids;
   TopExp::MapShapes(shape, TopAbs_FACE, faces);
   TopExp::MapShapes(shape, TopAbs_SOLID, solids);
   data.face_count = faces.Extent(); data.solid_count = solids.Extent();
@@ -128,20 +360,79 @@ ShapeData data_for(const TopoDS_Shape& original, bool validated=false) {
     GProp_GProps props; BRepGProp::VolumeProperties(shape, props);
     data.volume = props.Mass();
   }
-  BRepMesh_IncrementalMesh mesher(shape, 0.05, false, 0.25, false);
-  require(mesher.IsDone(), "Surface tessellation failed");
+  return data;
+}
+
+bool single_closed_solid(const TopoDS_Shape& shape, const TopTools_IndexedMapOfShape& faces) {
+  TopExp_Explorer solids(shape,TopAbs_SOLID);
+  if(!solids.More()) return false;
+  const auto solid=solids.Current();
+  solids.Next();
+  if(solids.More()) return false;
+  TopTools_IndexedMapOfShape solid_faces;
+  TopExp::MapShapes(solid,TopAbs_FACE,solid_faces);
+  if(solid_faces.Extent()!=faces.Extent()) return false;
+  TopExp_Explorer shells(solid,TopAbs_SHELL);
+  if(!shells.More()) return false;
+  for(;shells.More();shells.Next()) {
+    if(!BRep_Tool::IsClosed(shells.Current())) return false;
+  }
+  return true;
+}
+
+ShapeData data_for(const TopoDS_Shape& original, bool validated=false, bool certify_subtract=false,
+                   bool inspect_untagged_trim=false) {
+  StageTimer timer("serialize/mesh");
+  TopoDS_Shape shape;
+  TopTools_IndexedMapOfShape faces;
+  auto data=canonical_shape_data(original,validated,shape,faces);
+  inspect_untagged_trim=inspect_untagged_trim && data.solid_count==1 && single_closed_solid(shape,faces);
+  const auto mesh_shape=[&](const IMeshTools_Parameters& parameters,
+                            const TopTools_IndexedMapOfShape* refined_edges,
+                            double edge_deflection) {
+    data.positions.clear(); data.normals.clear(); data.indices.clear();
+    data.faces.clear(); data.planar_faces.clear();
+    BRepMesh_IncrementalMesh mesher;
+    mesher.SetShape(shape);
+    mesher.ChangeParameters()=parameters;
+    if(refined_edges) {
+      Handle(BRepMesh_Context) context=new BRepMesh_Context(parameters.MeshAlgo);
+      context->SetEdgeDiscret(new RefinePlanarTrimEdges(*refined_edges,edge_deflection));
+      mesher.Perform(context);
+    } else {
+      mesher.Perform();
+    }
+    if(!mesher.IsDone()) {
+      if(certify_subtract) throw SubtractTessellationError("surface mesher failed");
+      throw std::runtime_error("Surface tessellation failed");
+    }
   for (int f = 1; f <= faces.Extent(); ++f) {
     const auto face = TopoDS::Face(faces(f));
-    data.planar_faces.push_back(BRepAdaptor_Surface(face).GetType()==GeomAbs_Plane ? 1 : 0);
+    const BRepAdaptor_Surface face_surface(face);
+    const bool planar=face_surface.GetType()==GeomAbs_Plane;
+    data.planar_faces.push_back(planar ? 1 : 0);
     TopLoc_Location loc, surface_loc;
     const auto tri = BRep_Tool::Triangulation(face, loc);
+    const bool check_trim=planar && (certify_subtract || inspect_untagged_trim);
+    if((certify_subtract || check_trim) && (tri.IsNull() || tri->NbTriangles()==0))
+      reject_face(f,"no triangles generated");
     require(!tri.IsNull(), "A face could not be tessellated");
+    if(check_trim) validate_planar_trim(face,f,tri,loc,certify_subtract);
     const auto surface = BRep_Tool::Surface(face, surface_loc);
+    gp_Vec plane_normal;
+    if(certify_subtract && planar) {
+      const auto frame=face_surface.Plane().Position();
+      plane_normal=gp_Vec(frame.XDirection()).Crossed(gp_Vec(frame.YDirection()));
+      if(face.Orientation()==TopAbs_REVERSED) plane_normal.Reverse();
+    }
     require(data.positions.size() / 3 + tri->NbNodes() < 10000000, "Display mesh exceeds safety limit");
     const auto base = static_cast<uint32_t>(data.positions.size() / 3);
     for (int i = 1; i <= tri->NbNodes(); ++i) {
       auto point = tri->Node(i).Transformed(loc.Transformation());
-      data.positions.insert(data.positions.end(), {float(point.X()), float(point.Y()), float(point.Z())});
+      const float x=float(point.X()), y=float(point.Y()), z=float(point.Z());
+      if(certify_subtract && !(std::isfinite(x)&&std::isfinite(y)&&std::isfinite(z)))
+        reject_face(f,"non-finite export vertex");
+      data.positions.insert(data.positions.end(), {x,y,z});
       gp_Vec normal(0,0,0);
       if (tri->HasUVNodes() && !surface.IsNull()) {
         const auto uv = tri->UVNode(i);
@@ -153,14 +444,106 @@ ShapeData data_for(const TopoDS_Shape& original, bool validated=false) {
       }
       data.normals.insert(data.normals.end(), {float(normal.X()), float(normal.Y()), float(normal.Z())});
     }
+    const auto face_start=data.faces.size();
+    const auto exported_node=[&](int node) {
+      const auto offset=3*(base+uint32_t(node-1));
+      return gp_Pnt(data.positions[offset],data.positions[offset+1],data.positions[offset+2]);
+    };
     for (int i = 1; i <= tri->NbTriangles(); ++i) {
       int a,b,c; tri->Triangle(i).Get(a,b,c);
       if (face.Orientation() == TopAbs_REVERSED) std::swap(b,c);
+      if(certify_subtract) {
+        const auto pa=exported_node(a), pb=exported_node(b), pc=exported_node(c);
+        const auto normal=gp_Vec(pa,pb).Crossed(gp_Vec(pa,pc));
+        if(planar && normal.Dot(plane_normal)<=0)
+          reject_face(f,"triangle folds across the planar trim in export coordinates");
+        // Two sampled points near a curved pole can become identical in f32.
+        // Omit triangles with no export area; shared-edge checks below still
+        // reject any omission that leaves a gap or a non-manifold boundary.
+        if(!planar && normal.SquareMagnitude()==0) continue;
+      }
       data.indices.insert(data.indices.end(), {base+uint32_t(a-1),base+uint32_t(b-1),base+uint32_t(c-1)});
       data.faces.push_back(f-1);
     }
+    if(certify_subtract && data.faces.size()==face_start) reject_face(f,"no valid export triangles");
   }
-  return data;
+    if(certify_subtract) validate_subtract_mesh(data);
+  };
+  IMeshTools_Parameters parameters;
+  parameters.Deflection=0.05;
+  parameters.Angle=0.25;
+  std::string failure;
+  int failed_face=0;
+  if(!certify_subtract) {
+    try {
+      mesh_shape(parameters,nullptr,0);
+      return data;
+    } catch(const SubtractTessellationError& error) {
+      // The ordinary mesh of an untagged closed solid has a concrete trim
+      // defect. Certify any repaired mesh before returning it to the caller.
+      failure=error.what();
+      failed_face=error.face_number;
+      certify_subtract=true;
+      inspect_untagged_trim=false;
+      BRepTools::Clean(shape);
+    }
+  }
+  parameters.MeshAlgo=IMeshTools_MeshAlgoType_Watson;
+  const auto try_mesh=[&](const TopTools_IndexedMapOfShape* refined_edges=nullptr,double edge_deflection=0) {
+    try {
+      mesh_shape(parameters,refined_edges,edge_deflection);
+      data.brep.append(subtract_mesh_tag);
+      return true;
+    } catch(const SubtractTessellationError& error) {
+      if(failure.empty()) {
+        failure=error.what();
+        failed_face=error.face_number;
+      }
+    } catch(const Standard_Failure& error) {
+      if(failure.empty()) {
+        const auto message=error.GetMessageString();
+        failure=std::string("Subtract tessellation: ")+(message ? message : "OCCT mesher failed");
+      }
+    }
+    return false;
+  };
+  if(try_mesh()) return data;
+
+  // A curved shared edge can cross a nearby trim in the sampled domain even
+  // while the exact curves bound a valid sliver. Refine that edge for every
+  // adjacent face, leaving the rest of the meshing parameters unchanged.
+  TopTools_IndexedMapOfShape refined_edges;
+  if(failed_face>0 && failed_face<=faces.Extent()) {
+    const auto face=TopoDS::Face(faces(failed_face));
+    if(BRepAdaptor_Surface(face).GetType()==GeomAbs_Plane) {
+      for(TopExp_Explorer explorer(face,TopAbs_EDGE);explorer.More();explorer.Next()) {
+        const auto edge=TopoDS::Edge(explorer.Current());
+        TopLoc_Location location;
+        double first,last;
+        if(!BRep_Tool::Degenerated(edge) && !BRep_Tool::Curve(edge,location,first,last).IsNull()
+            && BRepAdaptor_Curve(edge).GetType()!=GeomAbs_Line)
+          refined_edges.Add(edge);
+      }
+    }
+  }
+  if(!refined_edges.IsEmpty()) {
+    for(double deflection:{1e-5,1e-6}) {
+      BRepTools::Clean(shape);
+      if(try_mesh(&refined_edges,deflection)) return data;
+    }
+  }
+
+  // Retain the finer whole-shape candidates for failures that cannot be
+  // assigned to one planar trim. All candidates use the same certificate.
+  parameters.MeshAlgo=IMeshTools_MeshAlgoType_Delabella;
+  parameters.MinSize=1e-7;
+  for(const auto& resolution:{std::pair<double,double>(0.002,0.08),{0.0001,0.03}}) {
+    BRepTools::Clean(shape);
+    parameters.Deflection=resolution.first;
+    parameters.Angle=resolution.second;
+    if(try_mesh()) return data;
+  }
+  throw std::runtime_error(failure+" (boundary refinement also failed)");
 }
 template<class F> Result* guarded(F function) noexcept {
   Result* result = nullptr;
@@ -408,7 +791,32 @@ extern "C" Result* s33d_occt_cylinders(const char* brep) noexcept {
   });
 }
 extern "C" Result* s33d_occt_read(const char* brep) noexcept {
-  return guarded([&](Result& r) { r.shapes.push_back(data_for(read_brep(brep))); });
+  return guarded([&](Result& r) {
+    const bool tagged=has_subtract_mesh_tag(brep);
+    r.shapes.push_back(data_for(read_brep(brep),false,tagged,!tagged));
+  });
+}
+extern "C" Result* s33d_occt_read_subtraction(const char* brep) noexcept {
+  return guarded([&](Result& r) {
+    const auto shape=read_brep(brep);
+    if(!TopExp_Explorer(shape,TopAbs_SOLID).More())
+      throw SubtractTessellationError("legacy result contains no solids");
+    r.shapes.push_back(data_for(shape,false,true));
+  });
+}
+extern "C" Result* s33d_occt_read_subtraction_geometry(const char* brep) noexcept {
+  return guarded([&](Result& r) {
+    TopoDS_Shape shape;
+    TopTools_IndexedMapOfShape faces;
+    auto data=canonical_shape_data(read_brep(brep),false,shape,faces);
+    require(data.solid_count>0 && std::isfinite(data.volume) && data.volume>0,
+      "Invalid subtraction solid geometry");
+    data.planar_faces.reserve(data.face_count);
+    for(int i=1;i<=faces.Extent();++i)
+      data.planar_faces.push_back(BRepAdaptor_Surface(TopoDS::Face(faces(i))).GetType()==GeomAbs_Plane ? 1 : 0);
+    data.brep.append(subtract_mesh_tag);
+    r.shapes.push_back(std::move(data));
+  });
 }
 extern "C" Result* s33d_occt_mesh(const double* positions, size_t vertices, const uint32_t* indices, size_t count) noexcept {
   return guarded([&](Result& r) {
@@ -591,6 +999,7 @@ extern "C" Result* s33d_occt_split(const char* brep, const double* origin, const
 }
 extern "C" Result* s33d_occt_transform(const char* brep, const double* m) noexcept {
   return guarded([&](Result& r) {
+    const bool certify_subtract=has_subtract_mesh_tag(brep);
     gp_GTrsf transform;
     for (int row=1; row<=3; ++row) for(int col=1; col<=4; ++col) transform.SetValue(row,col,m[(col-1)*4+row-1]);
     // SetForm() only classifies gp_GTrsf; it does not repair the zero scale
@@ -604,11 +1013,11 @@ extern "C" Result* s33d_occt_transform(const char* brep, const double* m) noexce
       gp_Trsf simple; simple.SetValues(m[0],m[4],m[8],m[12],m[1],m[5],m[9],m[13],m[2],m[6],m[10],m[14]);
       BRepBuilderAPI_Transform operation(read_brep(brep), simple, true);
       require(operation.IsDone(), "Exact transform failed");
-      r.shapes.push_back(data_for(operation.Shape()));
+      r.shapes.push_back(data_for(operation.Shape(),false,certify_subtract));
     } else {
       BRepBuilderAPI_GTransform operation(read_brep(brep), transform, true);
       require(operation.IsDone(), "Exact transform failed");
-      r.shapes.push_back(data_for(operation.Shape()));
+      r.shapes.push_back(data_for(operation.Shape(),false,certify_subtract));
     }
   });
 }
@@ -729,7 +1138,20 @@ TopoDS_Shape boolean_result(const TopoDS_Shape& a,const TopoDS_Shape& b,int mode
     else if(mode==1) { BRepAlgoAPI_Cut op; output=build(op,"Exact subtract failed"); }
     else { BRepAlgoAPI_Common op; output=build(op,"Exact intersect failed"); }
     }
+    const bool subtract_solid=mode==1 && TopExp_Explorer(a,TopAbs_SOLID).More();
+    if(subtract_solid && (output.IsNull() || !TopExp_Explorer(output,TopAbs_SOLID).More()))
+      throw std::runtime_error("Subtract removed the entire target");
     validate_result(output);
+    if(subtract_solid) {
+      GProp_GProps before,after;
+      // Fixed-order integration keeps this classification bounded on trimmed
+      // surfaces. Adaptive integration can stall a regular interactive cut.
+      BRepGProp::VolumeProperties(a,before,false,false,false);
+      BRepGProp::VolumeProperties(output,after,false,false,false);
+      const auto tolerance=std::abs(before.Mass())*1e-9;
+      if(std::abs(before.Mass()-after.Mass())<=tolerance)
+        throw std::runtime_error("Subtract did not remove any material");
+    }
     return output;
 }
 }
@@ -744,7 +1166,8 @@ extern "C" Result* s33d_occt_extrude_face(const char* text,uint32_t index,const 
 extern "C" Result* s33d_occt_boolean(const char* left,const char* right,int mode) noexcept {
   return guarded([&](Result& r) {
     auto output=boolean_result(read_brep(left),read_brep(right),mode);
-    r.shapes.push_back(data_for(output,true));
+    const bool certify=mode==1 && TopExp_Explorer(output,TopAbs_SOLID).More();
+    r.shapes.push_back(data_for(output,true,certify));
   });
 }
 extern "C" Result* s33d_occt_boolean_refined(const char* left,const char* right,int mode) noexcept {
@@ -752,7 +1175,8 @@ extern "C" Result* s33d_occt_boolean_refined(const char* left,const char* right,
     // Local wall edits intersect many chordal/coplanar faces. Unify the
     // Boolean result and certify the serialized topology before committing.
     auto output=boolean_result(read_brep(left),read_brep(right),mode,true);
-    auto data=data_for(output,true);
+    const bool certify=mode==1 && TopExp_Explorer(output,TopAbs_SOLID).More();
+    auto data=data_for(output,true,certify);
     require(BRepCheck_Analyzer(read_brep(data.brep.c_str())).IsValid(),"Persisted Boolean topology is invalid");
     r.shapes.push_back(std::move(data));
   });
@@ -764,7 +1188,8 @@ extern "C" Result* s33d_occt_extrude_face_boolean(const char* text,uint32_t inde
     // Keep full cutter and result validation; omit only the unobserved cutter's
     // serialization, reparsing, triangulation and Rust/C++ buffer round-trip.
     auto output=boolean_result(source,prism,cut?1:0);
-    r.shapes.push_back(data_for(output,true));
+    const bool certify=cut && TopExp_Explorer(output,TopAbs_SOLID).More();
+    r.shapes.push_back(data_for(output,true,certify));
   });
 }
 extern "C" Result* s33d_occt_fixture(int kind) noexcept {
@@ -814,3 +1239,8 @@ extern "C" const uint32_t* s33d_occt_faces(const Result* r,size_t i) noexcept { 
 extern "C" const uint8_t* s33d_occt_planar_faces(const Result* r,size_t i) noexcept { return r->shapes[i].planar_faces.data(); }
 extern "C" uint32_t s33d_occt_face_count(const Result* r,size_t i) noexcept { return r->shapes[i].face_count; }
 extern "C" uint32_t s33d_occt_solid_count(const Result* r,size_t i) noexcept { return r->shapes[i].solid_count; }
+extern "C" double s33d_occt_solid_volume(const Result* r,size_t i) noexcept {
+  if(!r || i>=r->shapes.size()) return 0;
+  const auto& shape=r->shapes[i];
+  return shape.solid_count && std::isfinite(shape.volume) && shape.volume>0 ? shape.volume : 0;
+}

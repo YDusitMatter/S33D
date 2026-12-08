@@ -36,7 +36,7 @@ impl ViewDir {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Camera {
     pub eye: Vec3,
     pub target: Vec3,
@@ -111,17 +111,23 @@ impl Camera {
 
     /// 投影矩阵（wgpu：z ∈ [0,1] 深度）。
     pub fn proj_matrix(&self, aspect: f32) -> Mat4 {
+        self.projection(aspect, self.near, self.far)
+    }
+
+    /// Rendering maps near to 1 and far to 0 for floating-point depth precision.
+    /// Construct the reverse projection directly to preserve the small depth
+    /// differences that would be lost by subtracting forward depth from 1.
+    pub(crate) fn render_proj_matrix(&self, aspect: f32) -> Mat4 {
+        self.projection(aspect, self.far, self.near)
+    }
+
+    fn projection(&self, aspect: f32, near: f32, far: f32) -> Mat4 {
         if self.ortho {
             let h = self.ortho_half;
             let w = h * aspect;
-            Mat4::orthographic_rh(-w, w, -h, h, self.near, self.far)
+            Mat4::orthographic_rh(-w, w, -h, h, near, far)
         } else {
-            Mat4::perspective_rh(
-                self.fov_y_deg.to_radians(),
-                aspect.max(1e-4),
-                self.near,
-                self.far,
-            )
+            Mat4::perspective_rh(self.fov_y_deg.to_radians(), aspect.max(1e-4), near, far)
         }
     }
 
@@ -298,6 +304,29 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_projection_reverses_depth_and_keeps_screen_coordinates_and_clip_planes() {
+        for ortho in [false, true] {
+            let camera = Camera {
+                ortho,
+                far: 2_200_000.0,
+                ..Camera::default()
+            };
+            let picking = camera.proj_matrix(1.6);
+            let rendering = camera.render_proj_matrix(1.6);
+            let near = rendering.project_point3(-Vec3::Z * camera.near);
+            let far = rendering.project_point3(-Vec3::Z * camera.far);
+            assert!((near.z - 1.0).abs() <= f32::EPSILON);
+            assert!(far.z.abs() <= f32::EPSILON);
+
+            let point = Vec3::new(72.0, -44.0, -660_000.0);
+            let front = rendering.project_point3(point);
+            let back = rendering.project_point3(point - Vec3::Z * 100.0);
+            assert!(0.0 < back.z && back.z < front.z && front.z < 1.0);
+            assert_eq!(front.truncate(), picking.project_point3(point).truncate());
+        }
+    }
 
     #[test]
     fn recenter_fits_small_large_and_narrow_views_in_perspective() {

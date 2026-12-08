@@ -7,7 +7,7 @@ offers a desktop shortcut and creates a Start menu shortcut; neither installatio
 nor uninstallation changes Agent registration or user settings. It never starts
 S33D automatically. Close S33D and its bridge before updating.
 
-The 2026-11-22 candidate refresh retains version `0.1.0-alpha.1`. See
+The Windows CAD update is version `0.1.0-alpha.2`, build `20261207-1`. See
 `RELEASE-NOTES.md` for the latest behavior. An audited, frozen candidate commit,
 local secret scanning, fresh privacy-mapped binaries and clean-machine acceptance
 are release gates. Maintainer audit reports and the internal release checklist
@@ -25,7 +25,7 @@ dependencies, install tools, sign the package, or install the resulting package.
 cargo build --release --locked -p s33d-app --bin s33d-app --bin s33d-agent
 .\scripts\package-source.ps1 -OutputDirectory 'target\source-bundle\alpha-1'
 .\scripts\package-windows.ps1 `
-    -SourceBundlePath 'target\source-bundle\alpha-1\S33D-0.1.0-alpha.1-source.zip' `
+    -SourceBundlePath 'target\source-bundle\alpha-2\S33D-0.1.0-alpha.2-source.zip' `
     -IsccPath 'target\packaging-tools\InnoSetup\ISCC.exe'
 ```
 

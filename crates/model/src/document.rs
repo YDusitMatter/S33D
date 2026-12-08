@@ -694,6 +694,9 @@ pub struct DocumentSnapshot {
     pub groups: Vec<ObjectGroup>,
     pub next_body_id: u64,
     pub name: String,
+    /// Preserve optional workspace settings when this build opens a newer archive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    simulation: Option<serde_json::Value>,
 }
 
 /// `.s33d` 工程中的完整文档状态：当前 objects 以及 undo/redo 快照。
@@ -751,6 +754,7 @@ pub struct Document {
     pub groups: Vec<ObjectGroup>,
     next_body_id: u64,
     name: String,
+    simulation: Option<serde_json::Value>,
     undo_stack: Vec<DocumentSnapshot>,
     redo_stack: Vec<DocumentSnapshot>,
 }
@@ -778,6 +782,7 @@ impl Document {
             groups: Vec::new(),
             next_body_id: 1,
             name: name.to_string(),
+            simulation: None,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
         }
@@ -799,6 +804,7 @@ impl Document {
             groups: self.groups.clone(),
             next_body_id: self.next_body_id,
             name: self.name.clone(),
+            simulation: self.simulation.clone(),
         }
     }
 
@@ -836,6 +842,7 @@ impl Document {
             groups: archive.current.groups,
             next_body_id: archive.current.next_body_id,
             name: archive.current.name,
+            simulation: archive.current.simulation,
             undo_stack: archive.undo_stack,
             redo_stack: archive.redo_stack,
         }
@@ -847,6 +854,7 @@ impl Document {
         self.groups = snap.groups;
         self.next_body_id = snap.next_body_id;
         self.name = snap.name;
+        self.simulation = snap.simulation;
     }
 
     /// 记录修改前状态（每个可变操作的第一步调用）。
@@ -1342,5 +1350,49 @@ mod tests {
             "oldest retained snapshot is live"
         );
         assert!(live.contains(&ShapeId(Document::MAX_UNDO_STEPS as u64 + 21)));
+    }
+}
+
+#[cfg(test)]
+mod legacy_snapshot_compatibility {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_snapshots_preserve_optional_workspace_through_save_and_history() {
+        let snapshot = json!({"bodies": [], "next_body_id": 1, "name": "CAD"});
+        let mut null_snapshot = snapshot.clone();
+        null_snapshot["simulation"] = serde_json::Value::Null;
+        let mut populated_snapshot = snapshot.clone();
+        populated_snapshot["simulation"] = json!({"schema_revision": 1});
+        let archive = json!({
+            "current": snapshot,
+            "undo_stack": [null_snapshot],
+            "redo_stack": [populated_snapshot],
+        });
+        let loaded: DocumentArchive = serde_json::from_value(archive).unwrap();
+        let mut doc = Document::from_archive(loaded);
+        assert_eq!(doc.snapshot().simulation, None);
+
+        let saved = serde_json::to_value(doc.archive()).unwrap();
+        assert!(saved.pointer("/current/simulation").is_none());
+        assert!(saved.pointer("/undo_stack/0/simulation").is_none());
+        assert_eq!(
+            saved["redo_stack"][0]["simulation"],
+            json!({"schema_revision": 1})
+        );
+
+        assert!(doc.redo());
+        let reloaded: DocumentArchive =
+            serde_json::from_value(serde_json::to_value(doc.archive()).unwrap()).unwrap();
+        let mut doc = Document::from_archive(reloaded);
+        assert_eq!(
+            doc.snapshot().simulation,
+            Some(json!({"schema_revision": 1}))
+        );
+        assert!(doc.undo());
+        assert_eq!(doc.snapshot().simulation, None);
+        assert!(doc.undo());
+        assert_eq!(doc.snapshot().simulation, None);
     }
 }

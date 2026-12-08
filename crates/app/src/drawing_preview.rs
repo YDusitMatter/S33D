@@ -51,7 +51,7 @@ pub(super) fn sync(app: &mut S33DApp) {
         let mesh = app
             .mesh_cache
             .get(&shape)
-            .cloned()
+            .map(|cached| cached.mesh.clone())
             .map(Ok)
             .unwrap_or_else(|| app.kernel.tessellate(shape));
         match mesh {

@@ -141,6 +141,7 @@ Model export suggests the current project name and defaults to STEP (`.step`). S
 - While creating in Sketch or Draw 3D, click another top-level tool to commit valid current changes and leave creation. An empty sketch, plane picker, or unplaced primitive exits without adding an object. Switching Draw 3D primitive types also commits the placed preview first. A failed Apply keeps the current session for correction. Sketch Move/Rotate numeric previews are applied when switching tools. The destination still requires its usual objects/closed regions; switching does not invent a selection.
 
 - Draw 3D creates boxes, cylinders, spheres, cones, and tori.
+- New cylinders use analytic circular walls. Previously saved faceted cylinders retain the geometry saved with the project.
 - Click once to place the base point, move the pointer to size the object, and click again to confirm the initial size.
 - Base position, width, depth, height, radius, and other exact parameters are available on the right.
 - For a Sphere, the first click and **Center Position** fields set the sphere center, not its bottom. Changing radius keeps this center fixed. Numeric input and sizing use a lightweight display preview; Apply generates and validates the exact sphere, then Done commits it. Old projects keep their geometry unchanged. The Agent `primitive.create` position retains its legacy base-point convention: for a default world-oriented sphere centered at C, use position C − (0, radius, 0).
@@ -153,6 +154,7 @@ Model export suggests the current project name and defaults to STEP (`.step`). S
 
 - Select a closed sketch region or a bounded planar surface. Press E for Extrude or P for Pocket. Pocket uses a selected solid or a unique visible solid linked to the profile. It can also infer a unique nearby solid based on the profile. Click the intended target in the viewport if several solids qualify.
 - Extrude uses Depth and can be Symmetric.
+- Extruding a sketch circle or concentric circular ring produces analytic cylindrical walls.
 - Pocket uses Depth or Through to cut completely through its target. A depth preview starts on the sketch plane and extends inward by the entered depth; a Through preview spans the target along the cutting axis.
 - After a blind Pocket, its consumed sketch does not block hover or double-click selection of a matching planar floor. The opening rim and floor footprint must still match. Select the sketch in Objects to edit it; moved, edited, unrelated and coplanar regions keep their usual priority.
 - Revolve requires an axis and uses clockwise-positive Angle values.
@@ -178,9 +180,11 @@ Model export suggests the current project name and defaults to STEP (`.step`). S
 
 - Union accepts multiple objects. Selected operands share a preview color and merge when Apply is pressed.
 - Subtract computes Original Object (A) minus Subtracting Object (B). Swap objects reverses these slots without applying the operation.
+- **Apply** preserves exact geometry when the cut uses an exact operand and checks the result before showing or exporting its mesh. If the cut removes no material or would remove all of A, S33D keeps both operands and identifies the case in the status message. A successful cut that leaves disconnected solids reports how many are in the result object.
+- When available, **Create mesh copy** cuts from the display meshes and creates a separate approximate result while keeping both operands visible. Use **Apply** for work that needs exact surfaces. If a saved exact cut cannot produce a valid display mesh on reopen, S33D retains the recoverable exact geometry and reports the problem when meshing is required.
 - Intersect uses the same two slots and keeps their common volume.
 - Click either operand field to open a scrollable menu of visible solid objects (names and IDs). You can also pick in the viewport or Objects list. Choosing the other field's object moves it to the clicked field, clears the other field, and waits for a replacement; Apply requires both fields. Keep originals controls whether source objects remain visible.
-- Boolean previews do not modify the document until Apply is pressed.
+- **Apply** commits the previewed operation. To commit an approximate subtraction as a separate result, use **Create mesh copy** when available.
 
 ## 13. Mirror, Split, and Section View
 
@@ -328,6 +332,8 @@ The MCP bridge exposes six tools:
 - `s33d_workflow` returns the built-in modeling guide for the requested workflow.
 - `s33d_reference` lists optional project photos or returns one imported photo by asset ID.
 - `s33d_render` returns a native model image for inspection and comparison.
+
+For `boolean.apply` with `operation: "subtract"`, pass `body_ids` in target, cutter order. The method uses the regular subtraction checks and returns `geometry_error` if the cut is rejected. **Create mesh copy** is available in the desktop Subtract panel.
 
 New commands: `sketch.trim.preview` takes `sketch_id`, a local-plane UV `point:[u,v]` and positive `tolerance` in mm. It returns the removed segment, replacements, resulting regions and `preview_token` without editing anything. To commit, call `sketch.trim.apply` with the same inputs and that token. It retains the sketch body ID, rebuilds supported dependents and supports Undo/Redo. Changed inputs/sketches require a new preview; failed dependent rebuilding changes nothing. Preview does not validate dependents. Only committed Sketch objects in Idle mode are supported; composite outlines become segments and region indices must be re-queried afterward. `view.recenter` with `{}` centers visible objects and restores perspective without modifying geometry (Idle mode only).
 
@@ -477,6 +483,8 @@ After threading only part of a wall, each complete uncut cylindrical band remain
 ## Small windows and display scaling (2026-11-11)
 
 Getting Started scrolls its instructions while keeping its close control, “Don't show this again” and Got it accessible. Gear, Surface Texture, Tire and Wheel Rim generators scroll their parameter and preview area; validation and Generate/Apply remain below it. Scroll inside the parameter area to reach an expanded Position section. The Thread generator also scrolls parameters separately from warnings, Correct and Generate; saving a preset opens its own window so it does not consume the properties footer. Resizing a window or changing the font size recomputes the space available for these controls. Texture preview lines stay inside their preview box.
+
+In **Thread generator**, **Generate thread** and **save as preset** share the bottom action area and reflow when space is short.
 
 Windows placement uses the current monitor's work area and DPI, including the taskbar and normal window borders, and corrects the actual size returned by the OS. It does not change system display settings. These changes have automated layout and input coverage; physical mixed-DPI monitor moves, 4K font clarity and GPU rendering still require native display validation.
 

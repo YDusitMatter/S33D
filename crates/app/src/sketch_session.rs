@@ -715,20 +715,30 @@ impl SketchSession {
         snap_step: f64,
         additive: bool,
     ) -> bool {
+        let pick_tol = (snap_step * 1.2).max(1.5);
+        self.pointer_down_with_tolerance(p, snap_step, pick_tol, additive)
+    }
+
+    pub fn pointer_down_with_tolerance(
+        &mut self,
+        p: Point2,
+        snap_step: f64,
+        pick_tol: f64,
+        additive: bool,
+    ) -> bool {
         self.hover = Some(p);
         let n_before = self.entities.len();
+        let tol = pick_tol.max((snap_step * 1.2).max(1.5));
         if self.tool == SketchTool::Trim {
-            return self.trim_at(p, (snap_step * 1.2).max(1.5));
+            return self.trim_at(p, tol);
         }
         if self.tool == SketchTool::Align {
-            let tol = (snap_step * 1.2).max(1.5);
             if let Some(index) = self.pick_entity(p, tol) {
                 self.toggle_align_entity(index);
             }
             return false;
         }
         if matches!(self.tool, SketchTool::Move | SketchTool::Rotate) {
-            let tol = (snap_step * 1.2).max(1.5);
             if let Some(index) = self.pick_entity(p, tol) {
                 self.select_transform_entity(index, additive);
             } else if !additive {
@@ -737,7 +747,6 @@ impl SketchSession {
             return false;
         }
         if self.tool == SketchTool::Pick {
-            let tol = (snap_step * 1.2).max(1.5);
             if !self.begin_entity_drag(p, tol, additive) && !additive {
                 self.deselect();
             }

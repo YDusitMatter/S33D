@@ -91,8 +91,7 @@ impl S33DApp {
         // must not overwrite user preferences with its cloned settings.
         if self.model_work.is_none() {
             if let Some(path) = &path {
-                crate::recent_projects::remember(&mut self.settings.recent_projects, path);
-                self.save_ui_preferences();
+                self.record_recent_project(path);
             }
         }
         self.project_session.path = path;
@@ -159,7 +158,7 @@ impl S33DApp {
         let text = self.project_to_s33d()?;
         // Write beside the destination, then rename: a failed write must not
         // truncate the last good project.
-        atomic_project_write(path, text.as_bytes()).map_err(|e| e.to_string())?;
+        atomic_write(path, text.as_bytes()).map_err(|e| e.to_string())?;
         self.mark_project_saved(Some(path.to_path_buf()));
         Ok(())
     }
@@ -181,10 +180,7 @@ impl S33DApp {
             }
             bytes.extend_from_slice(&chunk[..count]);
         }
-        self.report_model_progress(
-            ("Restoring geometry and drawings…", "正在恢复几何和图纸…"),
-            None,
-        )?;
+        self.report_model_progress(("Parsing project…", "正在解析工程…"), None)?;
         let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
         // Decoder constructs a replacement first; failure preserves the session.
         self.load_s33d_project(&text)?;
@@ -205,6 +201,22 @@ impl S33DApp {
                 worker
                     .open_project_from_path(&path)
                     .map_err(|e| ("file".into(), e))?;
+                let shapes: Vec<_> = worker
+                    .doc
+                    .bodies
+                    .iter()
+                    .filter(|body| body.visible)
+                    .filter_map(|body| body.shape)
+                    .collect();
+                for (index, shape) in shapes.iter().enumerate() {
+                    worker
+                        .report_model_progress(
+                            ("Preparing display meshes…", "正在准备显示网格…"),
+                            Some((index, shapes.len())),
+                        )
+                        .map_err(|e| ("cancelled".into(), e))?;
+                    worker.mesh_for(*shape);
+                }
                 Ok(serde_json::json!({
                     "_opened_project": path,
                     "_opened_drawing": serde_json::to_value(&worker.drawing)
@@ -318,7 +330,7 @@ impl S33DApp {
     }
 }
 
-fn atomic_project_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(crate) fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(0);

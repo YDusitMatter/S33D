@@ -81,6 +81,7 @@ fn verify_all_regions(app: &mut S33DApp, id: BodyId) {
                 symmetric: false,
                 bevel: 0.,
             },
+            true,
         )
         .unwrap();
         let solid = app.kernel.tessellate(shape).unwrap();

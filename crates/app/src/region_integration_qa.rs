@@ -1,6 +1,223 @@
 //! Production scene/command coverage for the two-hole review counterexample.
 use super::*;
 
+#[test]
+fn round_extrusion_uses_exact_geometry_through_desktop_and_linked_sketch_edits() {
+    let mut app = S33DApp::from_ui_state(UiStateFile::default(), false);
+    let plane = PlaneDef {
+        origin: [4.0, -7.0, 10.0],
+        ..PlaneDef::from_normal([0.0, 0.6, 0.8])
+    };
+    let center = [1.25, -2.75];
+    let sketch = SketchFeature {
+        plane,
+        entities: vec![SketchEntity::Circle { c: center, r: 5.0 }],
+        vertex_locks: Default::default(),
+        world_xyz_coordinates: false,
+        on_body: None,
+    };
+    let sketch_id = app.doc.alloc_id();
+    app.doc.add_body(Body {
+        id: sketch_id,
+        name: "Circle".into(),
+        kind: BodyKind::Sketch,
+        feature: Feature::Sketch(sketch.clone()),
+        shape: None,
+        material: Material::default(),
+        visible: true,
+    });
+    app.select_from_objects(sketch_id, false);
+    app.start_extrude();
+    let depth = -8.0;
+    app.set_extrude_depth(depth);
+    assert!(app.extrude_ctx.as_ref().unwrap().preview_error.is_none());
+    app.commit_extrude();
+    let exact_id = app.selected[0];
+    let check_cylinder = |app: &S33DApp, radius: f64| {
+        let shape = app.doc.body(exact_id).unwrap().shape.unwrap();
+        let exact = app
+            .kernel
+            .exact_shape(shape)
+            .expect("Circle must extrude analytically");
+        let expected_volume = std::f64::consts::PI * radius * radius * depth.abs();
+        assert!((exact.solid_volume - expected_volume).abs() < 1e-6);
+        assert_eq!(exact.solid_count, 1);
+        let cylinders = exact.cylinders().unwrap();
+        let [wall] = cylinders.as_slice() else {
+            panic!("Expected one cylinder: {cylinders:?}")
+        };
+        let wall_origin = glam::DVec3::new(wall[1], wall[2], wall[3]);
+        let source_center = glam::DVec3::from_array(plane.to_world(center[0], center[1]));
+        let relative_origin = wall_origin - source_center;
+        let axial_start = relative_origin.dot(plane.normal());
+        assert!(relative_origin.cross(plane.normal()).length() < 1e-6);
+        assert!((axial_start - depth).abs() < 1e-6 || axial_start.abs() < 1e-6);
+        assert!((wall[7] - radius).abs() < 1e-6 && (wall[8] - depth.abs()).abs() < 1e-6);
+    };
+    check_cylinder(&app, 5.0);
+
+    let legacy_shape = app
+        .kernel
+        .extrude_region(
+            &s33d_model::compute_regions(&sketch.entities)[0],
+            &plane,
+            depth,
+        )
+        .unwrap();
+    let mut legacy = app.doc.body(exact_id).unwrap().clone();
+    let legacy_id = app.doc.alloc_id();
+    legacy.id = legacy_id;
+    legacy.shape = Some(legacy_shape);
+    app.doc.add_body(legacy);
+    let saved = app.project_to_s33d().unwrap();
+    app.load_s33d_project(&saved).unwrap();
+    check_cylinder(&app, 5.0);
+    let legacy_shape = app.doc.body(legacy_id).unwrap().shape.unwrap();
+    assert!(app.kernel.exact_shape(legacy_shape).is_none());
+
+    app.edit_sketch(sketch_id);
+    app.sketch.as_mut().unwrap().entities[0] = SketchEntity::Polygon {
+        c: center,
+        r: 6.0,
+        n: 7,
+        rot: 0.0,
+    };
+    assert!(app.sync_active_sketch_edit());
+    let polygon_shape = app.doc.body(exact_id).unwrap().shape.unwrap();
+    assert!(app.kernel.exact_shape(polygon_shape).is_none());
+    app.sketch.as_mut().unwrap().entities[0] = SketchEntity::Circle { c: center, r: 6.0 };
+    app.finish_sketch();
+    check_cylinder(&app, 6.0);
+    let rebuilt_legacy = app.doc.body(legacy_id).unwrap().shape.unwrap();
+    assert!(app.kernel.exact_shape(rebuilt_legacy).is_none());
+    assert!(app.undo());
+    check_cylinder(&app, 5.0);
+}
+
+#[test]
+fn round_extrusion_agent_annulus_preserves_exact_bore_at_symmetric_depth() {
+    let mut app = S33DApp::from_ui_state(UiStateFile::default(), false);
+    let sketch = app
+        .execute_agent_request(AgentRequest::new(
+            json!(1),
+            "sketch.create",
+            json!({
+                "plane": "xy",
+                "entities": [
+                    {"type": "circle", "center": [2.0, 3.0], "radius": 3.0},
+                    {"type": "circle", "center": [2.0, 3.0], "radius": 10.0}
+                ]
+            }),
+        ))
+        .unwrap();
+    let sketch_id = sketch["id"].as_u64().unwrap();
+    let index = app
+        .regions_of(sketch_id)
+        .iter()
+        .position(|region| region.holes.len() == 1)
+        .unwrap();
+    let solid = app
+        .execute_agent_request(AgentRequest::new(
+            json!(2),
+            "feature.extrude",
+            json!({
+                "sketch_id": sketch_id,
+                "region_indices": [index],
+                "depth": 12.0,
+                "symmetric": true,
+            }),
+        ))
+        .unwrap();
+    let id = solid["id"].as_u64().unwrap();
+    let shape = app.doc.body(id).unwrap().shape.unwrap();
+    let exact = app
+        .kernel
+        .exact_shape(shape)
+        .expect("Annulus must extrude analytically");
+    let expected_volume = std::f64::consts::PI * (100.0 - 9.0) * 12.0;
+    assert!((exact.solid_volume - expected_volume).abs() < 1e-6);
+    assert_eq!(exact.solid_count, 1);
+    let walls = exact.cylinders().unwrap();
+    assert_eq!(walls.len(), 2);
+    assert!(walls
+        .iter()
+        .any(|w| (w[7] - 3.0).abs() < 1e-6 && w[9] == 1.0));
+    assert!(walls
+        .iter()
+        .any(|w| (w[7] - 10.0).abs() < 1e-6 && w[9] == 0.0));
+    let (min, max) = exact.mesh.bounds().unwrap();
+    assert!((min.z + 6.0).abs() < 1e-6 && (max.z - 6.0).abs() < 1e-6);
+}
+
+#[test]
+fn round_extrusion_retains_tiny_profiles_below_native_solid_tolerance() {
+    let mut kernel = TruckKernel::new();
+    let plane = DatumPlane::Top.def();
+    let sketch = SketchFeature {
+        plane,
+        entities: vec![SketchEntity::Circle {
+            c: [0.0, 0.0],
+            r: 0.002,
+        }],
+        vertex_locks: Default::default(),
+        world_xyz_coordinates: false,
+        on_body: None,
+    };
+    let regions = s33d_model::compute_regions(&sketch.entities);
+    assert_eq!(regions.len(), 1);
+    assert!(complete_round_profile(&sketch.entities, &regions[0]).is_some());
+    let depth = 0.00002;
+    assert!(extrude_round_profile(&mut kernel, &plane, [0., 0.], 0., 0.002, depth).is_err());
+    let shapes =
+        extrude_sketch_regions(&mut kernel, &sketch, &regions, &plane, depth, true).unwrap();
+    assert_eq!(shapes.len(), 1);
+    assert!(kernel.exact_shape(shapes[0]).is_none());
+    assert!(!kernel.tessellate(shapes[0]).unwrap().indices.is_empty());
+}
+
+#[test]
+fn round_extrusion_recognizer_keeps_clipped_eccentric_and_imported_profiles() {
+    let circle = SketchEntity::Circle {
+        c: [0.0, 0.0],
+        r: 10.0,
+    };
+    let clipped = [
+        circle.clone(),
+        SketchEntity::Line {
+            a: [-11.0, 0.0],
+            b: [11.0, 0.0],
+        },
+    ];
+    let regions = s33d_model::compute_regions(&clipped);
+    assert_eq!(regions.len(), 2);
+    for region in regions {
+        assert!(complete_round_profile(&clipped, &region).is_none());
+        assert!(complete_round_profile(std::slice::from_ref(&circle), &region).is_none());
+    }
+
+    let eccentric = [
+        circle.clone(),
+        SketchEntity::Circle {
+            c: [1.0, 0.0],
+            r: 3.0,
+        },
+    ];
+    let regions = s33d_model::compute_regions(&eccentric);
+    let annulus = regions.iter().find(|r| r.holes.len() == 1).unwrap();
+    assert!(complete_round_profile(&eccentric, annulus).is_none());
+
+    let imported = [SketchEntity::Path {
+        contours: vec![circle.to_chain()],
+        origin: [0.0, 0.0],
+        scale: 1.0,
+        rot: 0.0,
+        text: None,
+    }];
+    let regions = s33d_model::compute_regions(&imported);
+    assert_eq!(regions.len(), 1);
+    assert!(complete_round_profile(&imported, &regions[0]).is_none());
+}
+
 fn counterexample(scale: f64, shift: f64, world_origin: f64) -> (S33DApp, BodyId, usize) {
     let mut app = S33DApp::from_ui_state(UiStateFile::default(), false);
     let point = |x, y| [shift + x * scale, shift + y * scale];
@@ -147,6 +364,7 @@ fn invalid_cap_aborts_all_regions_before_allocating_a_solid() {
             symmetric: false,
             bevel: 0.,
         },
+        true,
     )
     .unwrap_err();
     assert!(error.contains("region 1"), "{error}");

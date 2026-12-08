@@ -8,13 +8,20 @@ use crate::mesh::MeshData;
 use crate::{KernelError, Result};
 use manifold_rust::linalg::{Mat3x4, Vec2, Vec3};
 use manifold_rust::manifold::Manifold;
-use manifold_rust::types::{Error as MfError, MeshGL, Polygons};
+use manifold_rust::types::{BooleanEngine, Error as MfError, MeshGL, Polygons};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoolOp {
     Union,
     Subtract,
     Intersect,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MeshOutput {
+    Raw,
+    ValidateCut,
+    RepairFeatureCut,
 }
 
 fn to_meshgl(m: &MeshData) -> MeshGL {
@@ -40,6 +47,22 @@ fn from_meshgl(gl: &MeshGL) -> MeshData {
 /// 网格布尔运算。输入 mesh 需为闭合流形；输出为新 MeshData。
 /// 运算前先焊接重复顶点（truck tessellation 的边界重复点）。
 pub fn boolean(a: &MeshData, b: &MeshData, op: BoolOp) -> Result<MeshData> {
+    boolean_impl(a, b, op, MeshOutput::Raw)
+}
+
+/// A standalone solid subtraction must both change material and produce
+/// a mesh that can be exported as a closed STL. Feature-local mesh cuts
+/// also use Boolean operations as intermediate steps.
+pub(crate) fn subtract_solids(a: &MeshData, b: &MeshData) -> Result<MeshData> {
+    boolean_impl(a, b, BoolOp::Subtract, MeshOutput::ValidateCut)
+}
+
+/// Subtract an internally generated tool, certifying the final float mesh.
+pub fn subtract_feature(a: &MeshData, b: &MeshData) -> Result<MeshData> {
+    boolean_impl(a, b, BoolOp::Subtract, MeshOutput::RepairFeatureCut)
+}
+
+fn boolean_impl(a: &MeshData, b: &MeshData, op: BoolOp, output: MeshOutput) -> Result<MeshData> {
     if a.is_empty() || b.is_empty() {
         return Err(KernelError::Boolean("empty operand mesh".into()));
     }
@@ -66,11 +89,49 @@ pub fn boolean(a: &MeshData, b: &MeshData, op: BoolOp) -> Result<MeshData> {
         BoolOp::Subtract => ma.difference(&mb),
         BoolOp::Intersect => ma.intersection(&mb),
     };
+    match boolean_output(&res, &ma, output) {
+        Err(first @ (KernelError::SubtractTessellation(_) | KernelError::Boolean(_)))
+            if output == MeshOutput::RepairFeatureCut =>
+        {
+            // A paired indexed result can still contain crossings along a
+            // dense intersection. Recompute from the original operands with
+            // the robust arrangement and apply the same output validation.
+            let retry = ma.difference_with_engine(&mb, BooleanEngine::Robust);
+            boolean_output(&retry, &ma, output).map_err(|error| {
+                KernelError::SubtractTessellation(format!("{first}; robust difference: {error}"))
+            })
+        }
+        result => result,
+    }
+}
+
+fn boolean_output(res: &Manifold, target: &Manifold, output: MeshOutput) -> Result<MeshData> {
     if res.status() != MfError::NoError {
         return Err(KernelError::Boolean(format!(
             "boolean failed: {:?}",
             res.status()
         )));
+    }
+    if output != MeshOutput::Raw {
+        if res.is_empty() {
+            return Err(KernelError::SubtractRemovedTarget);
+        }
+        let before = target.volume();
+        let after = res.volume();
+        if !before.is_finite() || !after.is_finite() || before <= 0.0 || after <= 0.0 {
+            return Err(KernelError::Boolean(
+                "Subtract requires positive solid volume".into(),
+            ));
+        }
+        let volume_epsilon = before * 1e-10;
+        if (before - after).abs() <= volume_epsilon {
+            return Err(KernelError::SubtractNoMaterial);
+        }
+        if after > before {
+            return Err(KernelError::Boolean(
+                "Subtract unexpectedly increased solid volume".into(),
+            ));
+        }
     }
     let gl = res.get_mesh_gl(-1);
     if gl.tri_verts.is_empty() || gl.vert_properties.is_empty() {
@@ -79,7 +140,7 @@ pub fn boolean(a: &MeshData, b: &MeshData, op: BoolOp) -> Result<MeshData> {
                 .into(),
         ));
     }
-    let out = from_meshgl(&gl);
+    let mut out = from_meshgl(&gl);
     if out
         .positions
         .iter()
@@ -90,7 +151,123 @@ pub fn boolean(a: &MeshData, b: &MeshData, op: BoolOp) -> Result<MeshData> {
             "boolean result contains non-finite geometry".into(),
         ));
     }
+    if output == MeshOutput::RepairFeatureCut {
+        collapse_repeated_positions(&mut out);
+        if let Err(first_error) = validate_subtract_mesh(&out) {
+            // Numerical slivers and overlapping seams need a topology-aware
+            // repair. Reuse the same bounds, surface and material checks as
+            // mesh-to-B-Rep conversion, then test the actual float output.
+            let facets = crate::faceted::prepare(&out).map_err(|error| {
+                KernelError::SubtractTessellation(format!("feature cut: {first_error}; {error}"))
+            })?;
+            let mut repaired = MeshData::new(
+                facets
+                    .positions
+                    .into_iter()
+                    .map(|p| p.map(|value| value as f32))
+                    .collect(),
+                facets.indices,
+            );
+            collapse_repeated_positions(&mut repaired);
+            validate_subtract_mesh(&repaired)?;
+            return Ok(repaired);
+        }
+        return Ok(out);
+    }
+    if output == MeshOutput::ValidateCut {
+        validate_subtract_mesh(&out)?;
+    }
     Ok(out)
+}
+
+fn position_key(position: [f32; 3]) -> [u32; 3] {
+    position.map(|value| if value == 0.0 { 0 } else { value.to_bits() })
+}
+
+/// Intersection vertices can differ in f64 but round to identical STL coordinates.
+/// Contract those edges without moving any point in the exported geometry.
+fn collapse_repeated_positions(mesh: &mut MeshData) {
+    let mut unique = std::collections::HashMap::new();
+    let mut positions = Vec::new();
+    let remap: Vec<_> = mesh
+        .positions
+        .iter()
+        .map(|&position| {
+            *unique.entry(position_key(position)).or_insert_with(|| {
+                let index = positions.len() as u32;
+                positions.push(position);
+                index
+            })
+        })
+        .collect();
+    if positions.len() == mesh.positions.len() {
+        return;
+    }
+    mesh.indices = mesh
+        .indices
+        .chunks_exact(3)
+        .filter_map(|triangle| {
+            let [a, b, c] = [triangle[0], triangle[1], triangle[2]].map(|i| remap[i as usize]);
+            (a != b && b != c && c != a).then_some([a, b, c])
+        })
+        .flatten()
+        .collect();
+    mesh.positions = positions;
+}
+
+/// Inspect the same float triangle positions that STL will receive.
+fn validate_subtract_mesh(mesh: &MeshData) -> Result<()> {
+    if mesh.is_empty() {
+        return Err(KernelError::SubtractTessellation(
+            "faceted result has no export triangles".into(),
+        ));
+    }
+    type PositionKey = [u32; 3];
+    let key = |index: u32| position_key(mesh.positions[index as usize]);
+    let mut edges = std::collections::HashMap::<(PositionKey, PositionKey), (u32, u32)>::new();
+    for (index, triangle) in mesh.indices.chunks_exact(3).enumerate() {
+        let point =
+            |i: usize| glam::DVec3::from_array(mesh.positions[triangle[i] as usize].map(f64::from));
+        if (point(1) - point(0))
+            .cross(point(2) - point(0))
+            .length_squared()
+            == 0.0
+        {
+            return Err(KernelError::SubtractTessellation(format!(
+                "faceted result has a collapsed triangle at index {index}"
+            )));
+        }
+        for (start, end) in [(0, 1), (1, 2), (2, 0)] {
+            let (a, b) = (key(triangle[start]), key(triangle[end]));
+            let (forward, reverse) = edges.entry((a.min(b), a.max(b))).or_default();
+            if a < b {
+                *forward += 1;
+            } else {
+                *reverse += 1;
+            }
+        }
+    }
+    if edges.values().any(|&pair| pair != (1, 1)) {
+        return Err(KernelError::SubtractTessellation(
+            "faceted result has open, non-manifold or inconsistently oriented edges".into(),
+        ));
+    }
+    let roundtrip = Manifold::from_mesh_gl(&to_meshgl(mesh));
+    if roundtrip.status() != MfError::NoError || roundtrip.has_self_intersections() {
+        return Err(KernelError::SubtractTessellation(
+            "faceted result is self-intersecting or cannot be read as a manifold".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn solid_component_count(mesh: &MeshData) -> usize {
+    let manifold = Manifold::from_mesh_gl(&to_meshgl(mesh));
+    manifold
+        .decompose()
+        .into_iter()
+        .filter(|piece| piece.volume() > 0.0)
+        .count()
 }
 
 /// 把位于子午面内的闭合截面绕任意轴旋转 360°，生成单个连续环形网格。

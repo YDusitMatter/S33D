@@ -505,16 +505,30 @@ fn display_thread_warning_save_and_print_windows_fit_short_screens_and_restore()
                             s.visible(label);
                             assert!(
                                 s.paint_visible(label),
-                                "clipped thread footer: {label}/{lang:?}/{font:?}/{w}/{h}"
+                                "clipped thread footer {label:?} at {w}x{h}, {lang:?}, {font:?}, {appearance:?}, dialog {scenario}; widget {:?}; text and clip rects {:?}",
+                                s.widgets(label),
+                                s.paint.iter().filter(|(text, _, _)| text == label).collect::<Vec<_>>()
                             );
                         }
                         if scenario == 1 {
                             s.visible(lang.text("Save thread preset", "保存螺纹预设"));
                             assert!(s.paint_visible(lang.text("Preset name", "预设名称")));
-                            s.visible(lang.text("Save", "保存"));
+                            let save = lang.text("Save", "保存");
+                            let button = s.visible(save);
+                            let labels = s.paint.iter().filter(|(text, _, _)| text == save);
+                            assert!(
+                                labels.clone().any(|(_, text, clip)| {
+                                    button.contains_rect(*text) && clip.contains_rect(*text)
+                                }),
+                                "Save preset button {button:?}, text and clip rects {:?}, at {w}x{h}, {lang:?}, {font:?}, {appearance:?}",
+                                labels.collect::<Vec<_>>()
+                            );
                         }
                         if scenario == 2 {
                             s.visible(lang.text("Print settings", "打印设置"));
+                            assert!(s.paint_visible(lang.text("Layer height", "层高")));
+                            s.visible(lang.text("Close", "关闭"));
+                            assert!(s.paint_visible(lang.text("Close", "关闭")));
                         }
                         observations += 1;
                     }

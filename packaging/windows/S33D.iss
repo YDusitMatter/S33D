@@ -1,7 +1,7 @@
 ; Build with scripts/package-windows.ps1 after building both release executables.
 ; StageDir contains only the audited payload assembled by that script.
 #ifndef AppVersion
-  #define AppVersion "0.1.0-alpha.1"
+  #define AppVersion "0.1.0-alpha.2"
 #endif
 #ifndef FileVersion
   #define FileVersion "0.1.0.0"

@@ -1,6 +1,20 @@
-# S33D Alpha Preview 0.1.0-alpha.1
+# S33D Alpha Preview 0.1.0-alpha.2
 
-Candidate refresh: 2026-11-23. The preview name and version are unchanged.
+## Windows CAD update · Build 20261207-1
+
+- Subtract retains analytic surfaces for exact operations. The desktop tool offers a separate mesh-copy option. The updated validation covers narrow end faces, through holes and reopening or moving legacy cut bodies.
+- Draw 3D cylinders and extrusions of complete circles and concentric rings retain cylindrical faces for downstream modeling.
+- The viewport uses reverse-Z depth for large models. Open windows in the same profile share the recent projects list.
+- Includes fixes for sketch and face selection, edge treatments, and the Thread Generator controls on short displays. The English and Simplified Chinese installers update the existing Alpha Preview installation and preserve the saved UI language.
+- This release contains the CAD application and its local MCP bridge. Simulation and its external services are outside this release.
+
+## Windows CAD 更新 · 构建 20261207-1
+
+- 精确差集保留解析曲面。桌面差集面板可单独生成近似网格副本。新增校验覆盖窄端面、通孔，以及旧差集实体重新打开和平移后的几何。
+- Draw 3D 圆柱、完整圆和同心圆环的拉伸保留圆柱面，便于继续选面和建模。
+- 视口改用反向深度缓冲，改善大型模型的深度显示。同一用户配置下打开的多个窗口共享最近工程列表。
+- 修正草图与面的选择、边缘加工和短屏下螺纹生成器的操作区。中英文安装器均可升级已有 Alpha Preview，并保留用户设置的界面语言。
+- 本次发布包括 CAD 主程序和本机 MCP 桥接。Simulation 及其外部服务留待后续发布。
 
 ## 2026-11-23 bilingual distribution, build 20261123-2
 

@@ -46,6 +46,7 @@ struct Outcome {
     result: AgentCommandResult,
     toasts: Vec<(String, Instant)>,
     hint: String,
+    mesh_cache: HashMap<ShapeId, CachedDisplayMesh>,
 }
 
 pub(crate) struct ModelJob {
@@ -150,11 +151,13 @@ impl S33DApp {
                     });
             let toasts = std::mem::take(&mut worker.toasts);
             let hint = std::mem::take(&mut worker.hint);
+            let mesh_cache = std::mem::take(&mut worker.mesh_cache);
             let _ = sender.send(Outcome {
                 state: ModelState::take(worker),
                 result,
                 toasts,
                 hint,
+                mesh_cache,
             });
         });
         Ok(())
@@ -335,7 +338,8 @@ impl S33DApp {
                     {
                         return Ok(value);
                     }
-                    if opened.is_some() {
+                    let opened_project = opened.is_some();
+                    if opened_project {
                         self.reset_document_tools();
                     }
                     outcome.state.install(self);
@@ -345,7 +349,18 @@ impl S33DApp {
                     }
                     self.toasts.extend(outcome.toasts);
                     self.hint = outcome.hint;
-                    self.mesh_cache.clear();
+                    if opened_project {
+                        self.mesh_cache = outcome.mesh_cache;
+                        let elapsed = job.started.elapsed().as_secs_f64();
+                        self.toast(match self.settings.language {
+                            UiLanguage::English => format!("Project opened in {elapsed:.1} s"),
+                            UiLanguage::ChineseSimplified => {
+                                format!("工程已打开，用时 {elapsed:.1} 秒")
+                            }
+                        });
+                    } else {
+                        self.mesh_cache.clear();
+                    }
                     self.section_cache.clear();
                     self.regions_cache.clear();
                     self.pick_geometry_cache.clear();
