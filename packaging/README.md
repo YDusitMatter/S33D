@@ -3,11 +3,12 @@
 The installer is a per-user Windows x64 package for S33D Alpha Preview. It needs
 no administrator rights and installs under `%LOCALAPPDATA%\Programs\S33D Alpha Preview`.
 The fixed AppId identifies this preview channel across updates. The installer
-offers a desktop shortcut and creates a Start menu shortcut; neither installation
-nor uninstallation changes Agent registration or user settings. It never starts
-S33D automatically. Close S33D and its bridge before updating.
+offers a desktop shortcut and creates a Start menu shortcut. Close S33D and its
+bridge before updating. On the next launch, S33D clears recent projects and
+enables local Agent Control once for this installation. Setup leaves project
+files, saved language and external MCP registrations in place.
 
-The Windows CAD update is version `0.1.0-alpha.2`, build `20261207-1`. See
+The Windows CAD update is version `0.1.0-alpha.2`, build `20261207-2`. See
 `RELEASE-NOTES.md` for the latest behavior. An audited, frozen candidate commit,
 local secret scanning, fresh privacy-mapped binaries and clean-machine acceptance
 are release gates. Maintainer audit reports and the internal release checklist

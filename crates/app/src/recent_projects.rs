@@ -19,10 +19,9 @@ pub fn read(path: &Path) -> Result<Option<Vec<PathBuf>>, String> {
     }
 }
 
-pub fn record(path: &Path, legacy: &[PathBuf], project: &Path) -> Result<Vec<PathBuf>, String> {
-    let path_error = |err: std::io::Error| format!("{}: {err}", path.display());
+pub(crate) fn lock_history(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(parent) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(path_error)?;
+        std::fs::create_dir_all(parent)?;
     }
     // Serialize read/modify/write across instances. The lock is released when
     // the handle is dropped, including when a window closes unexpectedly.
@@ -31,9 +30,14 @@ pub fn record(path: &Path, legacy: &[PathBuf], project: &Path) -> Result<Vec<Pat
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path.with_extension("lock"))
-        .map_err(path_error)?;
-    lock.lock().map_err(path_error)?;
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+pub fn record(path: &Path, legacy: &[PathBuf], project: &Path) -> Result<Vec<PathBuf>, String> {
+    let path_error = |err: std::io::Error| format!("{}: {err}", path.display());
+    let _lock = lock_history(path).map_err(path_error)?;
     let mut entries = read(path)?.unwrap_or_else(|| legacy.to_vec());
     remember(&mut entries, project);
     let bytes = serde_json::to_vec_pretty(&entries).map_err(|err| err.to_string())?;

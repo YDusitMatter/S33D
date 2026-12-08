@@ -1,5 +1,10 @@
 # S33D Alpha Preview 0.1.0-alpha.2
 
+## Windows CAD update · Build 20261207-2
+
+- The first launch after installation, upgrade or reinstall clears the recent projects list and enables local Agent Control. Later launches retain new entries and your Agent setting. Your projects and selected language are preserved.
+- 安装、升级或重装后，首次启动会清空最近工程列表并开启本机 Agent 控制。以后正常启动时保留新的工程记录和手动选择的 Agent 开关状态。工程文件和已有语言设置均保留。
+
 ## Windows CAD update · Build 20261207-1
 
 - Subtract retains analytic surfaces for exact operations. The desktop tool offers a separate mesh-copy option. The updated validation covers narrow end faces, through holes and reopening or moving legacy cut bodies.

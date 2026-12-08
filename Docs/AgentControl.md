@@ -387,4 +387,6 @@ The bridge negotiates only its supported MCP versions and advertises implemented
 
 ## Desktop guides and recent projects (2026-11-19)
 
+On the first launch after a Windows install, upgrade or reinstall, S33D clears File > Open Recent and turns on local Agent Control. Project files stay on disk. Subsequent launches remember newly opened projects and your choice in Settings > Agent Connect. The environment override `S33D_AGENT_DISABLE=1` takes precedence.
+
 The top-right workspace switch controls grid and RGB reference axes together, synchronized with View; Settings > Re-enable all hidden tips restores them. It is a display control and leaves snapping, geometry and the orientation gizmo intact. File > Open Recent keeps ten successful open/save paths in local preferences and uses the normal unsaved-changes guard and background loading. These controls are desktop-only; use published project.open with an actual path rather than inventing recent.* or guide-toggle commands. Native model images continue to exclude viewport guides.

@@ -38,6 +38,8 @@
 
 ## 1. 界面布局 / Interface
 
+Windows 安装、升级或重装后，S33D 首次启动会清空“最近打开”并开启本机 Agent 控制。之后正常启动会保留新记录和手动设置。
+
 2026-09-19：Sketch 新增 Trim（修剪），悬停橙红色预览、单击删除顶点/交点间片段，支持逐次撤销重做。用法见 [中文手册](UserManual.zh-CN.md#修剪trim) / [English guide](UserManual.en.md#trim)。
 
 - 左侧是建模工具栏：选择 Sketch、Draw 3D、Extrude、Boolean、Mirror 等命令。

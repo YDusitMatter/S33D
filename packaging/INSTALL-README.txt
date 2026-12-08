@@ -16,6 +16,8 @@ It does not start S33D, register an Agent, install an Agent skill in another
 application, or change file associations. Close S33D and its Agent bridge
 before updating. Agent registration is available later in S33D Settings.
 
+On the first launch after a Windows install, upgrade or reinstall, S33D clears File > Open Recent and turns on local Agent Control. Project files stay on disk. Subsequent launches remember newly opened projects and your choice in Settings > Agent Connect.
+
 Uninstall removes the installed application and its shortcuts. It leaves your
 projects, %LOCALAPPDATA%\S33D settings, and external Agent registrations intact.
 If you want to remove an Agent registration, use S33D Settings before uninstall.

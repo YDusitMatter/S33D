@@ -503,6 +503,8 @@ Importing photos into S33D is optional project reference storage or an alternate
 
 ### Viewport guides and recent projects (2026-11-19)
 
+On the first launch after a Windows install, upgrade or reinstall, S33D clears File > Open Recent and turns on local Agent Control. Project files stay on disk. Subsequent launches remember newly opened projects and your choice in Settings > Agent Connect.
+
 The switch at the top right of the 3D workspace shows or hides the auxiliary grid and RGB reference axes together. The View menu uses the same switch. Settings > Re-enable all hidden tips also restores both guides. This changes the display only; model geometry, snapping and the orientation gizmo are unaffected. The existing grid visibility is saved with the project.
 
 File > Open Recent lists up to ten recently opened or successfully saved projects, newest first. Hover over a project name to see its full path. Select it to open directly; unsaved changes still offer Save, Discard or Cancel. The list is kept in your local preferences across restarts. Failed or missing projects leave the current document and list intact; locate a moved file through Open Project to update its entry.

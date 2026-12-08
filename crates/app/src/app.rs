@@ -28,6 +28,8 @@ pub mod equation_surface;
 pub mod exact_tools;
 #[path = "export_jobs.rs"]
 mod export_jobs;
+#[path = "install_profile.rs"]
+mod install_profile;
 #[path = "model_progress.rs"]
 pub mod model_progress;
 #[cfg(test)]
@@ -971,6 +973,8 @@ fn output_reports_missing_registration(output: &Output) -> bool {
 pub(crate) struct UiStateFile {
     objects_panel_pos_v2: Option<[f32; 2]>,
     pub(crate) settings: AppSettings,
+    #[serde(skip)]
+    install_warning: Option<String>,
 }
 
 const DEBUG_LOG_PATH: &str = "debug/click-log.txt";
@@ -1050,7 +1054,7 @@ fn write_ui_state(path: &Path, state: &UiStateFile) -> Result<(), String> {
     }
     let json = serde_json::to_string_pretty(state)
         .map_err(|error| format!("cannot encode S33D settings: {error}"))?;
-    std::fs::write(path, json)
+    project_session::atomic_write(path, json.as_bytes())
         .map_err(|error| format!("cannot save settings to {}: {error}", path.display()))
 }
 
@@ -1059,7 +1063,24 @@ pub(crate) fn load_ui_state() -> UiStateFile {
         return UiStateFile::default();
     }
     let stable_path = user_ui_state_path();
-    let mut state = load_ui_state_from_paths(&stable_path, legacy_ui_state_paths());
+    let legacy = legacy_ui_state_paths();
+    let installation = std::env::current_exe().and_then(|exe| {
+        install_profile::apply(
+            &exe.with_file_name(install_profile::MARKER),
+            &stable_path,
+            &legacy,
+        )
+    });
+    let mut state = load_ui_state_from_paths(&stable_path, legacy);
+    if let Err(error) = installation {
+        state.install_warning = Some(format!(
+            "{}: {error}",
+            state.settings.language.text(
+                "Could not apply the installation defaults; S33D will retry next time",
+                "无法应用本次安装的默认设置，S33D 将在下次启动时重试",
+            )
+        ));
+    }
     if let Ok(Some(entries)) = crate::recent_projects::read(&crate::recent_projects::profile_path())
     {
         state.settings.recent_projects = entries;
@@ -1096,19 +1117,45 @@ fn load_ui_state_with_language(
     state
 }
 
-fn save_ui_state_checked(pos: Option<egui::Pos2>, settings: &AppSettings) -> Result<(), String> {
+fn save_ui_state_checked(
+    pos: Option<egui::Pos2>,
+    settings: &AppSettings,
+    agent_changed: bool,
+) -> Result<(), String> {
     if cfg!(test) {
         return Ok(());
     }
-    let state = UiStateFile {
+    let mut state = UiStateFile {
         objects_panel_pos_v2: pos.map(|pos| [pos.x, pos.y]),
         settings: settings.clone(),
+        ..Default::default()
     };
-    write_ui_state(&user_ui_state_path(), &state)
+    persist_profile(&user_ui_state_path(), &mut state, agent_changed)
+}
+
+fn persist_profile(
+    path: &Path,
+    state: &mut UiStateFile,
+    agent_changed: bool,
+) -> Result<(), String> {
+    let recent = path.with_file_name("recent_projects.json");
+    let _lock = crate::recent_projects::lock_history(&recent).map_err(|error| error.to_string())?;
+    if let Some(entries) = crate::recent_projects::read(&recent)? {
+        state.settings.recent_projects = entries;
+    }
+    // A second window can lack the listening socket or retain an older copy
+    // of the checkbox. Only an explicit Agent settings change owns these fields.
+    if !agent_changed {
+        if let Some(saved) = read_ui_state(path) {
+            state.settings.agent_control_enabled = saved.settings.agent_control_enabled;
+            state.settings.agent_control_port = saved.settings.agent_control_port;
+        }
+    }
+    write_ui_state(path, state)
 }
 
 fn save_ui_state(pos: Option<egui::Pos2>, settings: &AppSettings) {
-    let _ = save_ui_state_checked(pos, settings);
+    let _ = save_ui_state_checked(pos, settings, false);
 }
 
 fn append_debug_log(line: &str) {
@@ -1704,13 +1751,18 @@ impl S33DApp {
                 Arc::clone(&agent_desktop_lifetime),
             )
         };
-        if desktop
-            && !cfg!(test)
-            && settings.agent_control_enabled
-            && agent_server.address().is_none()
-        {
-            settings.agent_control_enabled = false;
-        }
+        let agent_control_status = if desktop && !cfg!(test) && settings.agent_control_enabled {
+            agent_server.startup_error().map(|error| {
+                format!(
+                    "{}: {error}",
+                    settings
+                        .language
+                        .text("Agent Control could not start", "Agent 控制无法启动")
+                )
+            })
+        } else {
+            None
+        };
         let kernel = TruckKernel::new();
         let doc = Document::new("Untitled Project");
         let scene = SceneData {
@@ -1804,7 +1856,7 @@ impl S33DApp {
             agent_server,
             agent_desktop_lifetime,
             agent_control_port_input,
-            agent_control_status: None,
+            agent_control_status,
             agent_registration_notice: None,
             rename_body_id: None,
             rename_body_text: String::new(),
@@ -1833,7 +1885,11 @@ impl S33DApp {
             show_grid: true,
             hint: "Ready. Press S to start a sketch, double-click a sketch region to select it."
                 .into(),
-            toasts: Vec::new(),
+            toasts: ui_state
+                .install_warning
+                .into_iter()
+                .map(|message| (message, std::time::Instant::now()))
+                .collect(),
             project_name: "Untitled Project".into(),
             project_session: project_session::ProjectSession::default(),
             references: Default::default(),
@@ -1929,7 +1985,7 @@ impl S33DApp {
     }
 
     fn save_agent_control_preferences(&mut self) -> bool {
-        match save_ui_state_checked(self.objects_panel_pos, &self.settings) {
+        match save_ui_state_checked(self.objects_panel_pos, &self.settings, true) {
             Ok(()) => true,
             Err(error) => {
                 let message = match self.settings.language {
@@ -1983,8 +2039,6 @@ impl S33DApp {
                 .unwrap_or("Agent Control could not start")
                 .to_string();
             self.agent_server = server;
-            self.settings.agent_control_enabled = false;
-            self.save_agent_control_preferences();
             self.toast(match self.settings.language {
                 UiLanguage::English => format!(
                     "Agent Control could not use port {port}: {error}. The port may be occupied; choose another port in Settings and try again."
@@ -18212,6 +18266,7 @@ mod gizmo_tests {
                 agent_control_port: 53_434,
                 ..AppSettings::default()
             },
+            ..Default::default()
         };
         write_ui_state(&legacy_path, &state).unwrap();
 
