@@ -23,7 +23,7 @@ dependencies, install tools, sign the package, or install the resulting package.
 
 ```powershell
 cargo build --release --locked -p s33d-app --bin s33d-app --bin s33d-agent
-.\scripts\package-source.ps1 -OutputDirectory 'target\source-bundle\alpha-1'
+.\scripts\package-source.ps1 -OutputDirectory 'target\source-bundle\alpha-2'
 .\scripts\package-windows.ps1 `
     -SourceBundlePath 'target\source-bundle\alpha-2\S33D-0.1.0-alpha.2-source.zip' `
     -IsccPath 'target\packaging-tools\InnoSetup\ISCC.exe'

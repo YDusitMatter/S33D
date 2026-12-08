@@ -32,7 +32,7 @@ Offset uses a frozen input snapshot and selected topology indices. Background pr
 
 `crates/kernel/native/occt_patches/Standard_Type.cxx` is derived from OCCT 7.8.1 and retains its upstream LGPL/exception copyright header (it is not relicensed as MPL). A small marked change gives the type registry container process lifetime. STEP static handles can otherwise unregister types after the ordinary registry destructor, causing a reproducible access violation during native test process exit. Individual type descriptors still unregister and free normally; the registry container is reclaimed by the OS at process exit. The bridge archive resolves this implementation before TKernel's original member, without modifying a shared Cargo cache. Include this modified source with corresponding OCCT source/build materials.
 
-The Windows build links OCCT statically. Distribute the upstream LGPL-2.1 and OCCT exception texts in `assets/licenses/occt/` along with the third-party inventory and corresponding build materials. The source kit includes the pinned OCCT dependency and S33D's compatibility patch. See the [source kit instructions](../packaging/SOURCE-README.md) for the rebuild procedure.
+The Windows build links OCCT statically. Distribute the upstream LGPL-2.1 and OCCT exception texts in `assets/licenses/occt/` along with the third-party inventory and corresponding build materials. The source kit includes the pinned OCCT dependency and S33D's compatibility patch. To rebuild, open `source/README.md` in your installation folder or `README.md` at the root of the extracted source kit.
 
 ### MSVC distribution path mapping
 
