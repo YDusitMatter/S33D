@@ -25,26 +25,60 @@ fn instance_id(text: &str) -> io::Result<String> {
     Ok(id.to_ascii_lowercase())
 }
 
+fn valid_preferences(bytes: &[u8]) -> Option<Value> {
+    let value: Value = serde_json::from_slice(bytes).ok()?;
+    if !value.is_object()
+        || value
+            .get("settings")
+            .is_some_and(|settings| !settings.is_object())
+    {
+        return None;
+    }
+    serde_json::from_value::<super::UiStateFile>(value.clone()).ok()?;
+    Some(value)
+}
+
+fn preserve_damaged_preferences(stable: &Path, bytes: &[u8]) -> io::Result<()> {
+    use io::Write;
+    for sequence in 1_u64.. {
+        let backup = stable.with_file_name(format!("ui_state.recovery-{sequence}.json"));
+        match fs::File::create_new(&backup) {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return file.sync_all();
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::read(&backup)? == bytes {
+                    return Ok(());
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("No available settings recovery filename"))
+}
+
 fn read_preferences(stable: &Path, legacy: &[PathBuf]) -> io::Result<Value> {
     // Patch only the two installation defaults, including in older profiles
     // that contain unrelated settings this version does not understand.
     match fs::read(stable) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            for path in legacy {
-                if let Some(value) = fs::read(path)
-                    .ok()
-                    .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-                {
-                    if value.is_object() {
-                        return Ok(value);
-                    }
-                }
+        Ok(bytes) => {
+            if let Some(value) = valid_preferences(&bytes) {
+                return Ok(value);
             }
-            Ok(json!({}))
+            preserve_damaged_preferences(stable, &bytes)?;
         }
-        Err(error) => Err(error),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
+    Ok(legacy
+        .iter()
+        .find_map(|path| {
+            fs::read(path)
+                .ok()
+                .and_then(|bytes| valid_preferences(&bytes))
+        })
+        .unwrap_or_else(|| json!({})))
 }
 
 pub(super) fn apply(marker: &Path, stable: &Path, legacy: &[PathBuf]) -> io::Result<()> {
@@ -74,6 +108,14 @@ pub(super) fn apply(marker: &Path, stable: &Path, legacy: &[PathBuf]) -> io::Res
     fs::create_dir_all(stable.with_file_name("applied-installs"))?;
     atomic_write(&recent, b"[]")?;
     atomic_write(stable, &serde_json::to_vec_pretty(&state)?)?;
+    if super::read_ui_state(stable)
+        .is_none_or(|s| !s.settings.agent_control_enabled || !s.settings.recent_projects.is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Could not verify installed preferences",
+        ));
+    }
     // Publish the receipt last so an interrupted migration is retried. Separate
     // receipts also let multiple installations share one profile without resets.
     fs::File::create_new(receipt)?;
@@ -83,7 +125,7 @@ pub(super) fn apply(marker: &Path, stable: &Path, legacy: &[PathBuf]) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{persist_profile, read_ui_state, UiLanguage};
+    use crate::app::{load_desktop_profile, persist_profile, read_ui_state, UiLanguage};
     use crate::recent_projects;
 
     const FIRST: &str = "7aaa9e5d-1556-4b9e-8d6c-a155cada0001";
@@ -136,6 +178,10 @@ mod tests {
         persist_profile(&stable, &mut window, true).unwrap();
         apply(&marker, &stable, &[]).unwrap();
         persist_profile(&stable, &mut stale_window, false).unwrap();
+        assert_eq!(
+            read_preferences(&stable, &[]).unwrap()["settings"]["custom_setting"],
+            123
+        );
         let saved = read_ui_state(&stable).unwrap();
         assert!(!saved.settings.agent_control_enabled);
         assert_eq!(saved.settings.recent_projects, vec![project.clone()]);
@@ -182,9 +228,6 @@ mod tests {
         assert!(apply(&marker, &stable, &[]).is_err());
         assert!(!stable.exists());
         fs::write(&marker, NEXT.to_ascii_uppercase()).unwrap();
-        fs::write(&stable, b"invalid preferences").unwrap();
-        assert!(apply(&marker, &stable, &[]).is_err());
-        assert_eq!(fs::read(&stable).unwrap(), b"invalid preferences");
         fs::write(&stable, br#"{"settings":{"agent_control_enabled":false}}"#).unwrap();
         fs::create_dir(&recent).unwrap();
         assert!(apply(&marker, &stable, &[]).is_err());
@@ -197,6 +240,80 @@ mod tests {
                 .settings
                 .agent_control_enabled
         );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn damaged_preferences_are_backed_up_and_repaired_before_ordinary_save() {
+        for damaged in [
+            b"invalid JSON".as_slice(),
+            br#"{"settings":{"language":"unknown"}}"#,
+            b"[]",
+        ] {
+            let dir = test_dir();
+            let marker = dir.join(MARKER);
+            let stable = dir.join("ui_state.json");
+            let legacy = dir.join("legacy.json");
+            let backup = dir.join("ui_state.recovery-1.json");
+            fs::write(&backup, b"older backup").unwrap();
+            fs::write(&marker, FIRST).unwrap();
+            fs::write(&stable, damaged).unwrap();
+            fs::write(&legacy, br#"{"custom_top":1,"settings":{"custom_key":2,"language":"ChineseSimplified","agent_control_port":54321,"recent_projects":["old"],"agent_control_enabled":false}}"#).unwrap();
+            let mut state =
+                load_desktop_profile(&stable, vec![legacy], UiLanguage::English, Ok(marker));
+            assert!(!state.settings.profile_read_only);
+            assert!(
+                state.settings.agent_control_enabled && state.settings.recent_projects.is_empty()
+            );
+            assert_eq!(state.settings.language, UiLanguage::ChineseSimplified);
+            assert_eq!(state.settings.agent_control_port, 54321);
+            persist_profile(&stable, &mut state, false).unwrap();
+            let raw = read_preferences(&stable, &[]).unwrap();
+            assert_eq!(raw["custom_top"], 1);
+            assert_eq!(raw["settings"]["custom_key"], 2);
+            assert_eq!(fs::read(&backup).unwrap(), b"older backup");
+            assert_eq!(
+                fs::read(dir.join("ui_state.recovery-2.json")).unwrap(),
+                damaged
+            );
+            assert!(read_ui_state(&stable).is_some());
+            assert!(dir.join("applied-installs").join(FIRST).is_file());
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn failed_profile_repair_keeps_the_old_bytes_through_startup_and_save() {
+        let dir = test_dir();
+        let stable = dir.join("ui_state.json");
+        let marker = dir.join(MARKER);
+        let legacy = dir.join("legacy.json");
+        let recent = dir.join("recent_projects.json");
+        let blocked = dir.join("applied-installs");
+        fs::write(&marker, FIRST).unwrap();
+        fs::write(&stable, b"damaged").unwrap();
+        fs::write(
+            &legacy,
+            br#"{"settings":{"recent_projects":["old"],"agent_control_enabled":false}}"#,
+        )
+        .unwrap();
+        fs::write(&recent, br#"["stale"]"#).unwrap();
+        fs::write(&blocked, b"occupied").unwrap();
+        let mut state = load_desktop_profile(
+            &stable,
+            vec![legacy.clone()],
+            UiLanguage::English,
+            Ok(marker.clone()),
+        );
+        assert!(state.settings.profile_read_only && state.settings.agent_control_enabled);
+        assert!(state.settings.recent_projects.is_empty());
+        assert!(persist_profile(&stable, &mut state, false).is_err());
+        assert_eq!(fs::read(&stable).unwrap(), b"damaged");
+        assert_eq!(fs::read(&recent).unwrap(), br#"["stale"]"#);
+        fs::remove_file(blocked).unwrap();
+        let retry = load_desktop_profile(&stable, vec![legacy], UiLanguage::English, Ok(marker));
+        assert!(!retry.settings.profile_read_only && retry.settings.recent_projects.is_empty());
+        assert!(dir.join("applied-installs").join(FIRST).is_file());
         fs::remove_dir_all(dir).unwrap();
     }
 }

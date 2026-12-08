@@ -735,6 +735,8 @@ impl UiUnit {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    #[serde(skip)]
+    pub(crate) profile_read_only: bool,
     pub appearance: crate::appearance::UiAppearance,
     pub last_input_directory: Option<PathBuf>,
     pub last_output_directory: Option<PathBuf>,
@@ -761,6 +763,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            profile_read_only: false,
             appearance: crate::appearance::UiAppearance::GraphiteStudio,
             last_input_directory: None,
             last_output_directory: None,
@@ -1062,26 +1065,46 @@ pub(crate) fn load_ui_state() -> UiStateFile {
     if cfg!(test) {
         return UiStateFile::default();
     }
-    let stable_path = user_ui_state_path();
-    let legacy = legacy_ui_state_paths();
-    let installation = std::env::current_exe().and_then(|exe| {
-        install_profile::apply(
-            &exe.with_file_name(install_profile::MARKER),
-            &stable_path,
-            &legacy,
-        )
-    });
-    let mut state = load_ui_state_from_paths(&stable_path, legacy);
-    if let Err(error) = installation {
+    let marker = std::env::current_exe().map(|exe| exe.with_file_name(install_profile::MARKER));
+    load_desktop_profile(
+        &user_ui_state_path(),
+        legacy_ui_state_paths(),
+        installation_language(),
+        marker,
+    )
+}
+
+fn load_desktop_profile(
+    stable: &Path,
+    legacy: Vec<PathBuf>,
+    language: UiLanguage,
+    marker: std::io::Result<PathBuf>,
+) -> UiStateFile {
+    if let Err(error) = marker.and_then(|path| install_profile::apply(&path, stable, &legacy)) {
+        // Do not implicitly migrate a legacy file over a damaged or unwritable profile.
+        let mut state = std::iter::once(stable)
+            .chain(legacy.iter().map(PathBuf::as_path))
+            .find_map(|path| read_ui_state_with_language(path, language))
+            .unwrap_or_else(|| {
+                let mut state = UiStateFile::default();
+                state.settings.language = language;
+                state
+            });
+        state.settings.recent_projects.clear();
+        state.settings.agent_control_enabled = true;
+        state.settings.profile_read_only = true;
         state.install_warning = Some(format!(
             "{}: {error}",
             state.settings.language.text(
-                "Could not apply the installation defaults; S33D will retry next time",
-                "无法应用本次安装的默认设置，S33D 将在下次启动时重试",
+                "Profile changes are temporary; S33D will retry the installation defaults next time",
+                "用户设置暂时仅在本次运行中生效，下次启动时会重试安装默认设置",
             )
         ));
+        return state;
     }
-    if let Ok(Some(entries)) = crate::recent_projects::read(&crate::recent_projects::profile_path())
+    let mut state = load_ui_state_with_language(stable, legacy, language);
+    if let Ok(Some(entries)) =
+        crate::recent_projects::read(&stable.with_file_name("recent_projects.json"))
     {
         state.settings.recent_projects = entries;
     }
@@ -1138,9 +1161,12 @@ fn persist_profile(
     state: &mut UiStateFile,
     agent_changed: bool,
 ) -> Result<(), String> {
+    if state.settings.profile_read_only {
+        return Err("The profile is read-only until installation defaults can be applied".into());
+    }
     let recent = path.with_file_name("recent_projects.json");
     let _lock = crate::recent_projects::lock_history(&recent).map_err(|error| error.to_string())?;
-    if let Some(entries) = crate::recent_projects::read(&recent)? {
+    if let Ok(Some(entries)) = crate::recent_projects::read(&recent) {
         state.settings.recent_projects = entries;
     }
     // A second window can lack the listening socket or retain an older copy
@@ -1151,7 +1177,28 @@ fn persist_profile(
             state.settings.agent_control_port = saved.settings.agent_control_port;
         }
     }
-    write_ui_state(path, state)
+    let mut document: Value = match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => json!({}),
+        Err(error) => return Err(error.to_string()),
+    };
+    let object = document.as_object_mut().ok_or("Invalid user settings")?;
+    let settings = object
+        .entry("settings")
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .ok_or("Invalid user settings")?;
+    if let Value::Object(known) =
+        serde_json::to_value(&state.settings).map_err(|error| error.to_string())?
+    {
+        settings.extend(known);
+    }
+    object.insert(
+        "objects_panel_pos_v2".into(),
+        json!(state.objects_panel_pos_v2),
+    );
+    let bytes = serde_json::to_vec_pretty(&document).map_err(|error| error.to_string())?;
+    project_session::atomic_write(path, &bytes).map_err(|error| error.to_string())
 }
 
 fn save_ui_state(pos: Option<egui::Pos2>, settings: &AppSettings) {
@@ -1945,7 +1992,7 @@ impl S33DApp {
 
     pub(super) fn record_recent_project(&mut self, project: &Path) {
         use crate::recent_projects;
-        if !cfg!(test) {
+        if !cfg!(test) && !self.settings.profile_read_only {
             match recent_projects::record(
                 &recent_projects::profile_path(),
                 &self.settings.recent_projects,
@@ -1967,7 +2014,7 @@ impl S33DApp {
     }
 
     pub(crate) fn refresh_recent_projects(&mut self) {
-        if !cfg!(test) {
+        if !cfg!(test) && !self.settings.profile_read_only {
             if let Ok(Some(entries)) =
                 crate::recent_projects::read(&crate::recent_projects::profile_path())
             {
